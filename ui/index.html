@@ -395,6 +395,19 @@ function renderList() {
           title: run ? 'Phiên đang chạy — dừng nó trước' : 'Đưa phiên này vào app desktop của tài khoản đã chọn',
           onclick: async () => {
             try {
+              // Chay thu truoc: cho thay ca cay phien (cha, con, chau) se di cung, roi moi chuyen that.
+              const plan = await post('/api/move', { id: s.id, profile: pick(), dryRun: true });
+              if (plan.already) { showMoved(s, pick(), plan); return; }
+              const fam = plan.family || [];
+              const names = fam.slice(0, 12).map((m) => '- ' + (m.title || m.localId) + (m.here ? ' (đã ở đó)' : '')).join('\n');
+              const extra = [plan.backlog ? `${plan.backlog} việc chờ` : '', plan.waiting ? `${plan.waiting} tin nhắn đang chờ gửi` : '']
+                .filter(Boolean).join(', ');
+              const msg = `Chuyển sang tài khoản ${pick()} trong app?\n\n`
+                + (fam.length > 1 ? `Phiên này nằm trong một cây ${fam.length} phiên (cha / con / tách nhánh). Cả cây đi cùng để app hiện đúng như cũ:\n` : '')
+                + names + (fam.length > 12 ? `\n… và ${fam.length - 12} phiên nữa` : '')
+                + (extra ? `\n\nĐi kèm: ${extra}.` : '')
+                + '\n\nCó bản sao trước khi chuyển; lỗi giữa chừng thì tự trả lại như cũ.';
+              if (!confirm(msg)) return;
               const r = await post('/api/move', { id: s.id, profile: pick() });
               await load();
               showMoved(s, pick(), r);
@@ -447,8 +460,12 @@ function showMoved(s, profile, r) {
          el('li', {}, 'Phiên “', s.title, '” sẽ có trong thanh bên. Bấm vào và gõ tiếp như bình thường.')]
       : [el('li', {}, 'Trong app desktop: ', el('b', {}, 'Log out'), ' rồi đăng nhập ', el('b', {}, who), '.'),
          el('li', {}, 'Phiên “', s.title, '” sẽ có trong thanh bên. Nếu chưa thấy, thoát hẳn app và mở lại.')];
+  const n = (r.family || []).length;
+  const what = n > 1 ? `cả cây ${n} phiên (gồm “${s.title}”)` : 'phiên';
+  const extra = [r.backlog ? `${r.backlog} việc chờ` : '', r.waiting ? `${r.waiting} tin nhắn đang chờ gửi` : ''].filter(Boolean).join(', ');
   box.replaceChildren(
-    el('b', {}, 'Đã chuyển phiên sang ' + who + '.'),
+    el('b', {}, r.already ? `Cả cây phiên đã ở ${who}.` : `Đã chuyển ${what} sang ${who}.`),
+    ...(extra ? [el('div', { class: 'small' }, 'Đi kèm: ' + extra + '.')] : []),
     el('ol', {}, ...steps),
     el('div', { class: 'small muted', style: 'margin-top:6px' }, 'Bản sao file cũ nằm trong %USERPROFILE%\\claude-switch\\backups. Không mở cùng phiên ở terminal và app một lúc.'),
     el('div', { class: 'actions' },

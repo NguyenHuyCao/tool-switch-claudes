@@ -155,41 +155,38 @@ function desktopMap() {
   return out;
 }
 
-// Bo cac truong gan voi tai khoan cu (phien Remote Control, connector cua to chuc cu).
-function sanitizeForAccount(j) {
-  delete j.bridgeSessionIds;
-  delete j.remoteMcpServersConfig;
-  j.remoteControlUserEnabled = false;
-  j.remoteControlAutoEligible = false;
-  j.isArchived = false;
-  return j;
-}
-
-function moveDesktopSession(cliId, target) {
+// Chuyen CA CAY phien (cha, con, chau, nhanh tach) sang tai khoan cua ho so `target`, vao dung to chuc ma app hien
+// cho tai khoan do. Truoc day chi chuyen 1 file va lay to chuc cua ho so terminal -> phien con o lai, hoac phien
+// nam vao thu muc app khong bao gio mo (tuong nhu bi mat).
+function moveDesktopFamily(cliId, target, { dryRun = false } = {}) {
   const info = desktopInfo();
   if (!info.ok) throw httpError(409, 'Không thấy dữ liệu của app Claude desktop trên máy này');
-  if (!target.accountUuid || !target.orgUuid) throw httpError(409, `Hồ sơ ${target.name} chưa có mã tài khoản — mở terminal hồ sơ đó một lần để Claude ghi lại`);
+  if (!target.accountUuid) throw httpError(409, `Hồ sơ ${target.name} chưa có mã tài khoản — mở terminal hồ sơ đó một lần để Claude ghi lại`);
   const d = desktopMap().get(cliId);
   if (!d) throw httpError(409, 'Phiên này chưa từng mở trong app desktop — chỉ mở tiếp được ở terminal');
-  if (d.account === target.accountUuid && d.org === target.orgUuid) return { localId: d.localId, already: true };
-  // App dang mo bang tai khoan dang giu phien: no co the ghi de file ngay sau khi ta chuyen di.
-  if (info.running && info.activeAccount === d.account) {
-    throw httpError(409, 'App desktop đang đăng nhập đúng tài khoản đang giữ phiên này. Đăng xuất / chuyển app sang tài khoản khác (hoặc thoát hẳn app) rồi bấm lại.');
+  const v = vault();
+  const org = v.orgFor(target.accountUuid, target.orgUuid);
+  if (!org) {
+    throw httpError(409, `Chưa biết app hiển thị tài khoản ${target.email || target.name} ở tổ chức nào. Mở app bằng tài khoản đó một lần `
+      + '(hoặc bấm "Lưu tài khoản" khi app đang ở tài khoản đó) rồi bấm lại.');
   }
-  const j = readJson(d.file);
-  if (!j) throw httpError(500, 'Không đọc được file mô tả phiên');
-  fs.mkdirSync(BACKUP_DIR, { recursive: true });
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  fs.copyFileSync(d.file, path.join(BACKUP_DIR, `${stamp}_${d.account.slice(0, 8)}_${d.localId}.json`));
-  const destDir = path.join(info.sessionsRoot, target.accountUuid, target.orgUuid);
-  fs.mkdirSync(destDir, { recursive: true });
-  const dest = path.join(destDir, `${d.localId}.json`);
-  const tmp = dest + '.kc-tmp';
-  fs.writeFileSync(tmp, JSON.stringify(sanitizeForAccount(j)));
-  fs.renameSync(tmp, dest);
-  fs.rmSync(d.file);
-  log('chuyen phien app', d.localId, d.account.slice(0, 8), '->', target.accountUuid.slice(0, 8));
-  return { localId: d.localId, already: false };
+  const fam = v.family(d.localId);
+  if (!fam) throw httpError(409, 'Không thấy phiên này trong app');
+
+  // Moi phien trong cay deu phai dang dung, va app khong duoc dang mo bang tai khoan dang giu mot phien nao trong cay
+  // (app dang chay se ghi lai file ngay sau khi ta chuyen di -> phien bi nhan doi / quay ve).
+  const running = runningMap();
+  const busy = fam.filter((m) => m.cliSessionId && running.has(m.cliSessionId));
+  if (busy.length) {
+    throw httpError(409, `Còn ${busy.length} phiên trong cây đang chạy: ${busy.map((m) => m.title || m.localId).join(', ')}. Dừng hết rồi bấm lại.`);
+  }
+  const holders = new Set(fam.filter((m) => !(m.acc === target.accountUuid && m.org === org)).map((m) => m.acc));
+  if (info.running && holders.has(info.activeAccount)) {
+    throw httpError(409, 'App desktop đang mở bằng tài khoản đang giữ phiên này. Dùng mục "App desktop — tài khoản đã lưu" để đổi app sang tài khoản đích (phiên tự đi theo), hoặc thoát hẳn app rồi bấm lại.');
+  }
+  const r = v.moveSessions(fam.map((m) => m.localId), target.accountUuid, org, { dryRun });
+  return { ...r, localId: d.localId, already: !r.moved && !r.duplicatesRemoved && !r.waiting && !r.backlog,
+    family: fam.map((m) => ({ title: m.title, localId: m.localId, here: m.acc === target.accountUuid && m.org === org })) };
 }
 
 function httpError(code, msg) { const e = new Error(msg); e.status = code; return e; }
@@ -531,10 +528,10 @@ const server = http.createServer(async (req, res) => {
       const p = prof(body.profile);
       if (!s) return send(res, 404, { error: 'Không tìm thấy phiên' });
       if (!p) return send(res, 400, { error: 'Không có hồ sơ này' });
-      const run = runningMap().get(s.id);
-      if (run) return send(res, 409, { error: `Phiên đang chạy (${run.where}, pid ${run.pid}). Dừng nó trước để không ghi chồng lịch sử.` });
       if (!s.cwdExists) return send(res, 409, { error: 'Thư mục của phiên không còn tồn tại' });
-      const r = moveDesktopSession(s.id, p);
+      if (switching) return send(res, 409, { error: 'Đang đổi tài khoản app — đợi xong' });
+      const r = moveDesktopFamily(s.id, p, { dryRun: body.dryRun === true });
+      if (body.dryRun === true) return send(res, 200, { ok: true, dryRun: true, ...r });
       await listSessions();
       const di = desktopInfo();
       const appOnTarget = di.running && di.activeAccount === p.accountUuid;

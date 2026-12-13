@@ -202,45 +202,184 @@ export function createDesktopVault({ appDir, vaultDir, sessionBackupDir, log = (
     return n;
   }
 
-  // Don moi phien ve <acc>/<org>. Phien trung (co o nhieu noi) giu ban moi nhat.
-  function syncSessions(acc, org, { dryRun = false } = {}) {
-    if (!UUID_RE.test(acc || '') || !UUID_RE.test(org || '')) throw new Error('Chưa biết tài khoản / tổ chức đích để dồn phiên');
+  // Moi thu muc <tai khoan>/<to chuc> dang co.
+  function placeDirs() {
+    const out = [];
+    let accs = [];
+    try { accs = fs.readdirSync(sessionsRoot).filter((a) => UUID_RE.test(a)); } catch { return out; }
+    for (const acc of accs) {
+      let orgs = [];
+      try { orgs = fs.readdirSync(path.join(sessionsRoot, acc)).filter((o) => UUID_RE.test(o)); } catch { continue; }
+      for (const org of orgs) out.push({ acc, org, dir: path.join(sessionsRoot, acc, org) });
+    }
+    return out;
+  }
+
+  const newestOf = (copies) => [...copies].sort((a, b) => b.mtime - a.mtime)[0];
+  const parentsOf = (j) => [j?.spawnedFrom?.sessionId, j?.forkedFromSessionId].filter((p) => LOCAL_RE.test(p || ''));
+
+  // Ca cay cua mot phien: moi phien noi voi no qua quan he cha-con (spawnedFrom) hoac tach nhanh (forkedFromSessionId),
+  // ca chieu len lan chieu xuong. App long phien con duoi phien cha, nen ca cay phai o cung mot tai khoan.
+  function family(localId) {
     const all = scanSessions();
+    if (!all.has(localId)) return null;
+    const meta = new Map();
+    const adj = new Map();
+    const link = (a, b) => {
+      if (!all.has(a) || !all.has(b)) return; // cha da bi xoa: bo qua, khong lam hong cay
+      if (!adj.has(a)) adj.set(a, new Set());
+      if (!adj.has(b)) adj.set(b, new Set());
+      adj.get(a).add(b); adj.get(b).add(a);
+    };
+    for (const [id, copies] of all) {
+      const n = newestOf(copies);
+      const j = readJson(n.file) || {};
+      meta.set(id, { localId: id, title: typeof j.title === 'string' ? j.title : null,
+        cliSessionId: typeof j.cliSessionId === 'string' ? j.cliSessionId : null, acc: n.acc, org: n.org,
+        parent: parentsOf(j)[0] || null });
+      for (const p of parentsOf(j)) link(id, p);
+    }
+    const seen = new Set([localId]);
+    const queue = [localId];
+    while (queue.length) for (const nb of adj.get(queue.shift()) || []) if (!seen.has(nb)) { seen.add(nb); queue.push(nb); }
+    return [...seen].map((id) => meta.get(id));
+  }
+
+  // To chuc ma app se hien cho tai khoan nay: app dang mo bang no > ban luu cua no > thu muc co nhieu phien nhat
+  // > to chuc cua ho so terminal (hint), chi khi app da tung tao dung thu muc <acc>/<hint> (khong doan bua).
+  function orgFor(acc, hint = null) {
+    if (!UUID_RE.test(acc || '')) return null;
+    const cur = current();
+    if (cur.account === acc && cur.org) return cur.org;
+    const m = readJson(path.join(accDir(acc), 'meta.json'));
+    if (UUID_RE.test(m?.orgUuid || '')) return m.orgUuid;
+    let best = null;
+    for (const p of placeDirs().filter((x) => x.acc === acc)) {
+      let n = 0;
+      try { n = fs.readdirSync(p.dir).filter((f) => f.endsWith('.json') && LOCAL_RE.test(f.slice(0, -5))).length; } catch { /* trong */ }
+      if (n && (!best || n > best.n)) best = { org: p.org, n };
+    }
+    if (best) return best.org;
+    if (UUID_RE.test(hint || '') && fs.existsSync(path.join(sessionsRoot, acc, hint))) return hint;
+    return null;
+  }
+
+  // Chuyen mot nhom phien ve <acc>/<org>, kem file di theo phien:
+  //   waiting-input/<localId>.json (tin nhan dang cho gui) va cac muc backlog/tasks.json co originSessionId thuoc nhom.
+  // Lam theo kieu giao dich: ghi het o dich + kiem tra, roi moi xoa nguon; loi o buoc nao thi tra lai nhu cu.
+  // allBacklog: gom ca viec cho khong thuoc phien nao (dung khi dong bo ca tai khoan).
+  function moveSessions(ids, acc, org, { dryRun = false, allBacklog = false, backupName = 'chuyen-phien', _beforeDelete } = {}) {
+    if (!UUID_RE.test(acc || '') || !UUID_RE.test(org || '')) throw new Error('Chưa biết tài khoản / tổ chức đích để chuyển phiên');
+    const all = scanSessions();
+    const set = new Set(ids.filter((id) => all.has(id)));
+    const destDir = path.join(sessionsRoot, acc, org);
+    const same = (a, b) => path.resolve(a) === path.resolve(b);
+
     const plan = [];
-    for (const [localId, copies] of all) {
-      copies.sort((a, b) => b.mtime - a.mtime);
+    for (const id of set) {
+      const copies = [...all.get(id)].sort((a, b) => b.mtime - a.mtime);
       const newest = copies[0];
       const atTarget = newest.acc === acc && newest.org === org;
       const stale = copies.slice(1);
       if (atTarget && !stale.length) continue;
-      plan.push({ localId, newest, stale, atTarget });
+      plan.push({ id, newest, stale, atTarget, dest: path.join(destDir, `${id}.json`) });
     }
-    const res = { total: all.size, moved: plan.filter((p) => !p.atTarget).length,
-      duplicatesRemoved: plan.reduce((n, p) => n + p.stale.length, 0), backup: null };
-    if (dryRun || !plan.length) return res;
 
-    // Chep ca cay truoc khi dong (file nho), giu KEEP_SESSION_BACKUPS ban gan nhat.
-    const bkRoot = path.join(sessionBackupDir, 'dong-bo-phien');
+    const others = placeDirs().filter((p) => !(p.acc === acc && p.org === org));
+    const waiting = new Map(); // localId -> [file...] (moi ban o noi khac)
+    for (const p of others) for (const id of set) {
+      const f = path.join(p.dir, 'waiting-input', `${id}.json`);
+      if (fs.existsSync(f)) waiting.set(id, [...(waiting.get(id) || []), f]);
+    }
+    const backlogSrc = []; // { file, doc, take: [...], keep: [...] }
+    for (const p of others) {
+      const file = path.join(p.dir, 'backlog', 'tasks.json');
+      const doc = readJson(file);
+      if (!doc || !Array.isArray(doc.items)) continue;
+      const take = doc.items.filter((it) => allBacklog || set.has(it?.originSessionId));
+      if (take.length) backlogSrc.push({ file, doc, take, keep: doc.items.filter((it) => !take.includes(it)) });
+    }
+
+    const res = { ids: [...set], total: set.size, moved: plan.filter((p) => !p.atTarget).length,
+      duplicatesRemoved: plan.reduce((n, p) => n + p.stale.length, 0), waiting: waiting.size,
+      backlog: backlogSrc.reduce((n, b) => n + b.take.length, 0), backup: null };
+    if (dryRun || (!plan.length && !waiting.size && !backlogSrc.length)) return res;
+
+    // Ban sao ca cay (file nho) truoc khi dong, giu KEEP_SESSION_BACKUPS ban gan nhat.
+    const bkRoot = path.join(sessionBackupDir, backupName);
     const bk = path.join(bkRoot, stamp());
     fs.cpSync(sessionsRoot, bk, { recursive: true });
     prune(bkRoot, KEEP_SESSION_BACKUPS);
     res.backup = bk;
 
-    const destDir = path.join(sessionsRoot, acc, org);
-    fs.mkdirSync(destDir, { recursive: true });
-    for (const p of plan) {
-      const dest = path.join(destDir, `${p.localId}.json`);
-      if (!p.atTarget) {
+    // --- buoc 1: ghi o dich (va sua backlog nguon), nho noi dung cu de lui lai ---
+    const undo = [];
+    const put = (file, text) => {
+      undo.push({ file, prev: fs.existsSync(file) ? fs.readFileSync(file) : null });
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      writeAtomic(file, text);
+    };
+    try {
+      for (const p of plan) {
+        if (p.atTarget) continue;
         const j = readJson(p.newest.file);
-        if (!j) { log('bo qua phien doc loi', p.localId); continue; }
-        writeAtomic(dest, JSON.stringify(sanitizeForAccount(j)));
-        fs.rmSync(p.newest.file, { force: true });
+        if (!j) throw new Error(`Không đọc được file mô tả phiên ${p.id}`);
+        put(p.dest, JSON.stringify(sanitizeForAccount(j)));
       }
-      for (const s of p.stale) if (path.resolve(s.file) !== path.resolve(dest)) fs.rmSync(s.file, { force: true });
+      for (const [id, files] of waiting) {
+        const dest = path.join(destDir, 'waiting-input', `${id}.json`);
+        if (fs.existsSync(dest)) continue; // dich da co ban dang cho: giu ban cua dich
+        const newest = [...files].sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0];
+        put(dest, fs.readFileSync(newest, 'utf8'));
+      }
+      if (backlogSrc.length) {
+        const destFile = path.join(destDir, 'backlog', 'tasks.json');
+        const destDoc = readJson(destFile);
+        const merged = destDoc && Array.isArray(destDoc.items) ? destDoc : { version: backlogSrc[0].doc.version ?? 1, items: [] };
+        const have = new Set(merged.items.map((it) => it?.id));
+        for (const b of backlogSrc) for (const it of b.take) if (!have.has(it?.id)) { merged.items.push(it); have.add(it?.id); }
+        put(destFile, JSON.stringify(merged));
+        for (const b of backlogSrc) put(b.file, JSON.stringify({ ...b.doc, items: b.keep }));
+      }
+      // Kiem tra: moi phien o dich doc duoc va dung la phien do.
+      for (const p of plan) {
+        if (p.atTarget) continue;
+        const a = readJson(p.dest), src = readJson(p.newest.file);
+        if (!a || a.cliSessionId !== src?.cliSessionId) throw new Error(`Kiểm tra sau khi ghi không khớp: ${p.id}`);
+      }
+      if (_beforeDelete) _beforeDelete();
+    } catch (e) {
+      for (const u of undo.reverse()) {
+        try { if (u.prev === null) fs.rmSync(u.file, { force: true }); else writeAtomic(u.file, u.prev); }
+        catch (e2) { log('lui lai loi', u.file, e2); }
+      }
+      log('chuyen phien loi, da tra lai nhu cu', e);
+      throw e;
     }
-    log('dong bo phien app ->', acc.slice(0, 8), org.slice(0, 8), `chuyen ${res.moved}, bo trung ${res.duplicatesRemoved}`);
+
+    // --- buoc 2: chi khi moi thu o dich da dung moi xoa ban o noi khac ---
+    for (const p of plan) {
+      if (!p.atTarget) fs.rmSync(p.newest.file, { force: true });
+      for (const s of p.stale) if (!same(s.file, p.dest)) fs.rmSync(s.file, { force: true });
+    }
+    for (const files of waiting.values()) for (const f of files) fs.rmSync(f, { force: true });
+    log('chuyen phien app ->', acc.slice(0, 8), org.slice(0, 8),
+      `${res.moved} phien, bo trung ${res.duplicatesRemoved}, cho ${res.waiting}, viec cho ${res.backlog}`);
     return res;
   }
 
-  return { current, list, setLabel, forget, backupAuth, rollback, save, restore, clear, syncSessions, countElsewhere, sessionsRoot };
+  // Chuyen ca cay cua mot phien.
+  function moveFamily(localId, acc, org, opts = {}) {
+    const fam = family(localId);
+    if (!fam) throw new Error('Không thấy phiên này trong app');
+    return { ...moveSessions(fam.map((m) => m.localId), acc, org, opts), family: fam };
+  }
+
+  // Don moi phien (va viec cho, tin nhan dang cho) ve <acc>/<org>. Phien trung giu ban moi nhat.
+  function syncSessions(acc, org, { dryRun = false } = {}) {
+    return moveSessions([...scanSessions().keys()], acc, org, { dryRun, allBacklog: true, backupName: 'dong-bo-phien' });
+  }
+
+  return { current, list, setLabel, forget, backupAuth, rollback, save, restore, clear, syncSessions, countElsewhere,
+    family, orgFor, moveSessions, moveFamily, sessionsRoot };
 }

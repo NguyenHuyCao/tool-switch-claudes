@@ -1,6 +1,7 @@
 # Du lieu rieng tren tung may - khong bao gio dua len git
 ui/.token
 ui/.notified.json
+ui/.accounts.json
 ui/server.log
 ui/server.log.1
 backups/

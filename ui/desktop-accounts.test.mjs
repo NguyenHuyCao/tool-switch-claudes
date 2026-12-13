@@ -69,7 +69,8 @@ test('dong bo: moi phien ve 1 tai khoan, trung thi giu ban moi nhat, giu trang t
   t.put(C, OC, sid(3), { title: 'cu' }, now - 60000);
   t.put(B, OB, sid(3), { title: 'moi' }, now);
   const dry = t.v.syncSessions(A, OA, { dryRun: true });
-  assert.deepEqual({ ...dry, backup: undefined }, { total: 3, moved: 2, duplicatesRemoved: 1, backup: undefined });
+  assert.deepEqual({ total: dry.total, moved: dry.moved, duplicatesRemoved: dry.duplicatesRemoved, backup: dry.backup },
+    { total: 3, moved: 2, duplicatesRemoved: 1, backup: null });
   assert.ok(fs.existsSync(path.join(t.appDir, 'claude-code-sessions', B, OB, sid(2) + '.json')), 'chay thu khong dong gi');
 
   const r = t.v.syncSessions(A, OA);
@@ -82,6 +83,121 @@ test('dong bo: moi phien ve 1 tai khoan, trung thi giu ban moi nhat, giu trang t
   assert.equal(fs.readdirSync(path.join(t.appDir, 'claude-code-sessions', C, OC)).length, 0);
   assert.equal(t.v.countElsewhere(A, OA), 0);
   assert.equal(t.v.syncSessions(A, OA).moved, 0, 'lan 2 khong con gi de dong');
+});
+
+// ---- cay phien: cha / con / tach nhanh phai di cung nhau ----
+// R (goc) <- C1 (spawnedFrom R) <- G (spawnedFrom C1); F tach tu C1 (forkedFromSessionId); U khong lien quan.
+const R = sid(1), C1 = sid(2), G = sid(3), F = sid(4), U = sid(5);
+const sess = (t) => path.join(t.appDir, 'claude-code-sessions');
+const filesAt = (t, acc, org) => { try { return fs.readdirSync(path.join(sess(t), acc, org)).filter((f) => f.startsWith('local_')).sort(); } catch { return []; } };
+const backlogAt = (t, acc, org) => { try { return JSON.parse(fs.readFileSync(path.join(sess(t), acc, org, 'backlog', 'tasks.json'), 'utf8')).items.map((i) => i.id).sort(); } catch { return null; } };
+function putTree(t, where = { R: [B, OB], C1: [B, OB], G: [B, OB], F: [B, OB], U: [B, OB] }) {
+  t.put(...where.R, R, { title: 'goc' });
+  t.put(...where.C1, C1, { title: 'con', spawnedFrom: { sessionId: R, taskId: 'task_1' } });
+  t.put(...where.G, G, { title: 'chau', spawnedFrom: { sessionId: C1, taskId: 'task_2' }, isArchived: true });
+  t.put(...where.F, F, { title: 'tach', forkedFromSessionId: C1 });
+  t.put(...where.U, U, { title: 'rieng' });
+}
+function putSide(t, acc, org, { waiting = [], backlog = [] }) {
+  const d = path.join(sess(t), acc, org);
+  for (const id of waiting) {
+    fs.mkdirSync(path.join(d, 'waiting-input'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'waiting-input', id + '.json'), JSON.stringify({ v: 1, sessionId: id, entries: [1] }));
+  }
+  if (backlog.length) {
+    fs.mkdirSync(path.join(d, 'backlog'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'backlog', 'tasks.json'), JSON.stringify({ version: 1, items: backlog }));
+  }
+}
+
+test('family: lay ca cay (cha, con, chau, nhanh tach) tu bat ky phien nao trong cay', () => {
+  const t = setup();
+  putTree(t);
+  const ids = (x) => t.v.family(x).map((m) => m.localId).sort();
+  assert.deepEqual(ids(G), [R, C1, G, F].sort(), 'tu chau');
+  assert.deepEqual(ids(R), [R, C1, G, F].sort(), 'tu goc');
+  assert.deepEqual(ids(U), [U], 'phien le chi co no');
+  assert.equal(t.v.family(sid(9)), null);
+});
+
+test('chuyen phien cha thi ca cay + viec cho + trang thai cho di theo; phien khac o lai', () => {
+  const t = setup();
+  putTree(t);
+  putSide(t, B, OB, { waiting: [G, U], backlog: [{ id: 'k1', originSessionId: C1 }, { id: 'k2', originSessionId: U }] });
+  putSide(t, A, OA, { backlog: [{ id: 'k0', originSessionId: sid(8) }] });
+
+  const dry = t.v.moveFamily(R, A, OA, { dryRun: true });
+  assert.equal(dry.moved, 4); assert.equal(dry.backlog, 1); assert.equal(dry.waiting, 1);
+  assert.deepEqual(filesAt(t, A, OA), [], 'chay thu khong dong gi');
+
+  const r = t.v.moveFamily(R, A, OA);
+  assert.ok(fs.existsSync(r.backup), 'co ban sao truoc khi chuyen');
+  assert.deepEqual(filesAt(t, A, OA), [R, C1, G, F].map((s) => s + '.json').sort());
+  assert.deepEqual(filesAt(t, B, OB), [U + '.json'], 'phien khong lien quan o lai');
+  const g = JSON.parse(fs.readFileSync(path.join(sess(t), A, OA, G + '.json'), 'utf8'));
+  assert.equal(g.isArchived, true, 'giu trang thai luu tru');
+  assert.equal(g.spawnedFrom.sessionId, C1, 'giu lien ket cha');
+  assert.ok(fs.existsSync(path.join(sess(t), A, OA, 'waiting-input', G + '.json')), 'trang thai cho di theo');
+  assert.ok(!fs.existsSync(path.join(sess(t), B, OB, 'waiting-input', G + '.json')));
+  assert.ok(fs.existsSync(path.join(sess(t), B, OB, 'waiting-input', U + '.json')), 'cua phien khac o lai');
+  assert.deepEqual(backlogAt(t, A, OA), ['k0', 'k1'], 'viec cho cua cay gop vao, khong mat viec cu');
+  assert.deepEqual(backlogAt(t, B, OB), ['k2']);
+});
+
+test('cay nam rai rac o nhieu tai khoan thi gom ve mot cho, khong de ban trung', () => {
+  const t = setup();
+  putTree(t, { R: [C, OC], C1: [A, OA], G: [B, OB], F: [B, OB], U: [C, OC] });
+  t.put(B, OB, C1, { title: 'con-cu', spawnedFrom: { sessionId: R } }, Date.now() - 60000); // ban cu trung
+  t.v.moveFamily(G, A, OA);
+  assert.deepEqual(filesAt(t, A, OA), [R, C1, G, F].map((s) => s + '.json').sort());
+  assert.deepEqual(filesAt(t, B, OB), []);
+  assert.deepEqual(filesAt(t, C, OC), [U + '.json']);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(sess(t), A, OA, C1 + '.json'), 'utf8')).title, 'con', 'giu ban moi nhat');
+});
+
+test('loi giua chung thi tra lai nguyen trang, khong mat phien nao', () => {
+  const t = setup();
+  putTree(t);
+  putSide(t, B, OB, { backlog: [{ id: 'k1', originSessionId: C1 }] });
+  putSide(t, A, OA, { backlog: [{ id: 'k0', originSessionId: sid(8) }] });
+  const before = { b: filesAt(t, B, OB), a: filesAt(t, A, OA) };
+  assert.throws(() => t.v.moveFamily(R, A, OA, { _beforeDelete: () => { throw new Error('mat dien'); } }), /mat dien/);
+  assert.deepEqual(filesAt(t, B, OB), before.b, 'phien goc con nguyen');
+  assert.deepEqual(filesAt(t, A, OA), before.a, 'dich khong bi them file do');
+  assert.deepEqual(backlogAt(t, A, OA), ['k0']);
+  assert.deepEqual(backlogAt(t, B, OB), ['k1']);
+});
+
+test('dong bo tai khoan cung mang theo viec cho va trang thai cho', () => {
+  const t = setup();
+  putTree(t);
+  putSide(t, B, OB, { waiting: [U], backlog: [{ id: 'k2', originSessionId: U }, { id: 'k3', originSessionId: sid(8) }] });
+  t.v.syncSessions(A, OA);
+  assert.deepEqual(backlogAt(t, A, OA), ['k2', 'k3'], 'khi gom het thi gom ca viec cho mo coi');
+  assert.ok(fs.existsSync(path.join(sess(t), A, OA, 'waiting-input', U + '.json')));
+});
+
+test('orgFor: to chuc ma app hien cho tai khoan do (app dang mo > ban luu > noi co nhieu phien)', () => {
+  const t = setup();
+  assert.equal(t.v.orgFor(A), OA, 'tai khoan app dang mo');
+  t.put(B, OC, sid(6)); t.put(B, OB, sid(7)); t.put(B, OB, sid(8));
+  assert.equal(t.v.orgFor(B), OB, 'chua luu: lay thu muc co nhieu phien nhat');
+  const cfg = t.cfgNow(); Object.assign(cfg, { lastKnownAccountUuid: B, lastActiveOrgUuid: OC });
+  fs.writeFileSync(path.join(t.appDir, 'config.json'), JSON.stringify(cfg));
+  t.v.save();
+  Object.assign(cfg, { lastKnownAccountUuid: A, lastActiveOrgUuid: OA });
+  fs.writeFileSync(path.join(t.appDir, 'config.json'), JSON.stringify(cfg));
+  assert.equal(t.v.orgFor(B), OC, 'da luu: theo ban luu');
+  assert.equal(t.v.orgFor(sid(1)), null);
+});
+
+test('orgFor: tai khoan chua co phien nao thi dung to chuc cua ho so, chi khi app da co thu muc do', () => {
+  const t = setup();
+  assert.equal(t.v.orgFor(C, OC), null, 'app chua tung tao thu muc C/OC -> khong doan');
+  fs.mkdirSync(path.join(sess(t), C, OB), { recursive: true });
+  fs.mkdirSync(path.join(sess(t), C, OC), { recursive: true });
+  assert.equal(t.v.orgFor(C, OC), OC);
+  assert.equal(t.v.orgFor(C, 'khong-hop-le'), null);
 });
 
 test('lui lai dua dang nhap ve nhu truoc khi doi', () => {
