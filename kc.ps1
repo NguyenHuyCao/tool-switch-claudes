@@ -55,7 +55,16 @@ function Sync-Profile([string]$dir) {
 function Setup-Profile([string]$name) {
   if ($name -eq 'a') { Write-Host "Ho so a la ~/.claude, khong can setup."; return }
   $dir = Get-ProfileDir $name
+  $marker = Join-Path $dir '.kc-profile'
+  if ((Test-Path $dir) -and -not (Test-Path $marker) -and -not (Test-Path (Join-Path $dir '.credentials.json'))) {
+    $own = @(Get-ChildItem $dir -Force | Where-Object { $_.LinkType -ne 'Junction' })
+    $links = @(Get-ChildItem $dir -Force | Where-Object { $_.LinkType -eq 'Junction' })
+    if ($own.Count -and -not $links.Count) {
+      throw "$dir da co du lieu cua chuong trinh khac (khong phai ho so kc). Chon ten khac, vd: kc setup c"
+    }
+  }
   New-Item -ItemType Directory -Force $dir | Out-Null
+  Set-Content -Path $marker -Value 'ho so kc' -Encoding ascii
   foreach ($d in $Shared) {
     $target = Join-Path $Base $d
     $link   = Join-Path $dir $d
@@ -93,7 +102,10 @@ function Run-Profile([string]$name, [string[]]$claudeArgs) {
 
 function Show-Status {
   Write-Host "claude: $(try { Find-Claude } catch { 'KHONG CO' })"
-  $dirs = @($Base) + @(Get-ChildItem $HOME -Directory -Force -Filter '.claude-*' | ForEach-Object FullName)
+  # Bo qua thu muc cua chuong trinh khac trung tien to (vd ~/.claude-code-gui)
+  $dirs = @($Base) + @(Get-ChildItem $HOME -Directory -Force -Filter '.claude-*' | Where-Object {
+    (Test-Path (Join-Path $_.FullName '.kc-profile')) -or (Test-Path (Join-Path $_.FullName '.credentials.json')) -or
+    @(Get-ChildItem $_.FullName -Force | Where-Object { $_.LinkType -eq 'Junction' }).Count } | ForEach-Object FullName)
   foreach ($d in $dirs) {
     $name = if ($d -eq $Base) { 'a' } else { (Split-Path $d -Leaf).Substring(8) }
     $login = if (Test-Path (Join-Path $d '.credentials.json')) { 'da dang nhap' } else { 'CHUA dang nhap' }

@@ -84,6 +84,11 @@ button.primary:hover:not(:disabled) { filter: brightness(1.08); }
 .moved ol { margin: 6px 0 0; padding-left: 20px; }
 .offline { border-color: var(--bad); background: var(--bad-soft); margin-bottom: 8px; }
 .offline code { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+.app-current { display: flex; gap: 10px 16px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.app-current .who { font-weight: 600; font-size: 15px; }
+.card.active { border-color: var(--ok); }
+.card.dashed { border-style: dashed; }
+body.busy main button { pointer-events: none; opacity: .5; }
 [hidden] { display: none !important; }
 #toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: min(92vw, 560px);
          background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 8px; font-size: 13px;
@@ -111,7 +116,13 @@ button.primary:hover:not(:disabled) { filter: brightness(1.08); }
 
   <div id="limits" class="card limits" role="alert" hidden></div>
 
-  <h2>Tài khoản</h2>
+  <section id="appSection" hidden>
+    <h2>App desktop — tài khoản đã lưu</h2>
+    <div id="appCurrent" class="card app-current"></div>
+    <div class="accounts" id="appAccounts" style="margin-top:10px"></div>
+  </section>
+
+  <h2>Tài khoản terminal (kc)</h2>
   <div class="accounts" id="accounts"></div>
 
   <h2>Phiên làm việc</h2>
@@ -157,9 +168,9 @@ function el(tag, attrs = {}, ...kids) {
   return n;
 }
 
-function toast(msg, err) {
+function toast(msg, err, ms) {
   const t = $('#toast'); t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
-  clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = ''; }, err ? 6000 : 3000);
+  clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = ''; }, ms || (err ? 6000 : 3000));
 }
 
 const OFFLINE_MSG = 'Server quản lý đang tắt — mở terminal và chạy: ' + '%USERPROFILE%\\claude-switch\\kc.cmd ui';
@@ -228,7 +239,7 @@ function renderAccounts() {
       el('div', { class: 'acc-mail small ' + (p.email ? '' : 'muted') }, p.email || 'chưa rõ email'),
       el('div', { class: 'small muted' }, shared),
       el('div', { class: 'actions' },
-        el('button', { onclick: async () => { try { await post('/api/login', { profile: p.name }); toast('Đã mở terminal — gõ /login nếu cần'); } catch (e) { toast(e.message, true); } } },
+        el('button', { onclick: async () => { try { await post('/api/login', { profile: p.name }); toast('Đã mở terminal — gõ /login. Nếu trình duyệt tự vào tài khoản cũ: đăng xuất claude.ai trên trình duyệt, hoặc chép link đăng nhập sang cửa sổ ẩn danh', false, 9000); } catch (e) { toast(e.message, true); } } },
           p.loggedIn ? 'Mở terminal / đổi đăng nhập' : 'Đăng nhập'))));
   }
   const inp = el('input', { placeholder: 'tên, vd c', 'aria-label': 'Tên hồ sơ mới', maxlength: '20' });
@@ -239,6 +250,87 @@ function renderAccounts() {
       const name = inp.value.trim().toLowerCase();
       try { await post('/api/setup', { name }); toast('Đã tạo hồ sơ ' + name); await load(); } catch (e) { toast(e.message, true); }
     } }, 'Tạo'))));
+}
+
+// ---------- app desktop: tai khoan da luu, doi 1 cham ----------
+const short = (u) => (u || '').slice(0, 8);
+function accName(a) { return a ? (a.label || a.email || 'Tài khoản ' + short(a.accountUuid || a.account)) : 'chưa rõ'; }
+
+async function appSwitch(target, targetName) {
+  const A = state.appAccounts;
+  let plan;
+  try { plan = await post('/api/app-switch', { target, dryRun: true }); } catch (e) { toast(e.message, true); return; }
+  const busy = state.sessions.filter((s) => s.running && s.running.where === 'app desktop');
+  const lines = [];
+  lines.push('App Claude desktop sẽ TẮT rồi MỞ LẠI (khoảng 10–20 giây).');
+  if (busy.length) lines.push(`${busy.length} phiên đang chạy trong app sẽ dừng giữa chừng (hội thoại vẫn còn):\n- ` + busy.map((s) => s.title).join('\n- '));
+  if (plan.saveCurrent) lines.push('Lưu đăng nhập hiện tại: ' + accName(A.current) + (A.current.saved ? ' (cập nhật bản lưu)' : ' (lưu lần đầu)'));
+  if (target === 'new') lines.push('Đăng xuất để bạn đăng nhập tài khoản mới. Đăng nhập xong, bấm "Đồng bộ phiên" để đưa toàn bộ phiên sang tài khoản đó.');
+  else if (target !== A.current.account) lines.push('Đăng nhập lại: ' + targetName);
+  if (plan.sessions) lines.push(plan.sessions.moved || plan.sessions.duplicatesRemoved
+    ? `Dồn phiên: ${plan.sessions.moved} phiên chuyển về ${targetName}` + (plan.sessions.duplicatesRemoved ? `, bỏ ${plan.sessions.duplicatesRemoved} bản trùng` : '') + ` (tổng ${plan.sessions.total}, có bản sao lưu trước khi dồn)`
+    : `Phiên: cả ${plan.sessions.total} phiên đã ở ${targetName}`);
+  lines.push('Phiên chạy ở terminal không bị ảnh hưởng.');
+  if (!confirm(lines.join('\n\n') + '\n\nTiếp tục?')) return;
+  document.body.classList.add('busy');
+  toast('Đang tắt app, đổi tài khoản và mở lại…', false, 30000);
+  try {
+    const r = await post('/api/app-switch', { target });
+    const s = r.sessions;
+    toast(target === 'new' ? 'Xong — app đang ở màn hình đăng nhập, hãy đăng nhập tài khoản mới'
+      : 'Xong — app đã mở bằng ' + targetName + (s ? ` · ${s.moved} phiên vừa dồn về` : ''), false, 8000);
+  } catch (e) { toast(e.message, true); }
+  document.body.classList.remove('busy');
+  await load();
+}
+
+function renderAppAccounts() {
+  const A = state.appAccounts;
+  $('#appSection').hidden = !A?.ok;
+  if (!A?.ok) return;
+  const cur = A.current || {};
+  const curName = cur.account ? accName({ ...cur, accountUuid: cur.account }) : null;
+  const info = !cur.signedIn || !cur.account
+    ? el('div', {}, el('div', { class: 'who' }, 'App chưa đăng nhập'),
+        el('div', { class: 'small muted' }, 'Đăng nhập trong app, rồi bấm “Đồng bộ phiên” để lưu tài khoản và đưa toàn bộ phiên về đó.'))
+    : el('div', {},
+        el('div', { class: 'who' }, 'App đang mở: ', curName, ' ',
+          cur.saved ? el('span', { class: 'badge b-ok' }, 'Đã lưu') : el('span', { class: 'badge b-warn', title: 'Tự lưu ở lần chuyển tài khoản tới, hoặc bấm Đồng bộ phiên' }, 'Chưa lưu')),
+        el('div', { class: 'small muted' }, cur.elsewhere == null ? 'Chưa biết tổ chức đang mở — mở một phiên trong app rồi làm mới.'
+          : cur.elsewhere ? `${cur.elsewhere} phiên đang nằm ở tài khoản khác nên app không hiện.` : 'Mọi phiên của app đều đang hiện ở tài khoản này.'));
+  const syncBtn = cur.account && cur.signedIn
+    ? el('button', { class: cur.elsewhere || !cur.saved ? 'primary' : '', title: 'Tắt app, lưu đăng nhập này, dồn mọi phiên về tài khoản này rồi mở lại',
+        onclick: () => appSwitch(cur.account, curName) }, cur.saved ? 'Đồng bộ phiên' : 'Lưu tài khoản + đồng bộ phiên')
+    : null;
+  $('#appCurrent').replaceChildren(info, el('div', { class: 'actions', style: 'margin:0' }, syncBtn));
+
+  const box = $('#appAccounts'); box.replaceChildren();
+  for (const a of A.saved) {
+    const isCur = a.accountUuid === cur.account && cur.signedIn;
+    const name = accName(a);
+    box.append(el('div', { class: 'card' + (isCur ? ' active' : '') },
+      el('div', { class: 'acc-head' }, el('span', { class: 'acc-name', style: 'font-size:14px;font-family:inherit' }, name),
+        isCur ? el('span', { class: 'badge b-ok' }, 'Đang mở') : null),
+      el('div', { class: 'acc-mail small muted' }, (a.email && a.label && a.label !== a.email ? a.email + ' · ' : '') + 'mã ' + short(a.accountUuid) +
+        (a.savedAt ? ' · lưu ' + ago(a.savedAt) : '')),
+      el('div', { class: 'actions' },
+        el('button', { class: 'primary', disabled: isCur || !a.complete, title: a.complete ? 'Tắt app, đổi sang tài khoản này, đưa mọi phiên theo, mở lại' : 'Bản lưu thiếu',
+          onclick: () => appSwitch(a.accountUuid, name) }, 'Chuyển sang'),
+        el('button', { onclick: async () => {
+          const v = prompt('Tên hiển thị (vd email):', a.label || a.email || '');
+          if (v == null) return;
+          try { await post('/api/app-label', { account: a.accountUuid, label: v }); await load(); } catch (e) { toast(e.message, true); }
+        } }, 'Đổi tên'),
+        el('button', { disabled: isCur, onclick: async () => {
+          if (!confirm(`Xoá bản lưu đăng nhập của ${name} khỏi máy?\nPhiên và hội thoại không bị xoá; muốn dùng lại thì "Thêm tài khoản" và đăng nhập lại.`)) return;
+          try { await post('/api/app-forget', { account: a.accountUuid }); await load(); } catch (e) { toast(e.message, true); }
+        } }, 'Xoá'))));
+  }
+  box.append(el('div', { class: 'card dashed' },
+    el('div', { class: 'acc-head' }, el('span', { class: 'acc-name' }, '+'), el('span', {}, 'Thêm tài khoản cho app')),
+    el('div', { class: 'small muted', style: 'margin:6px 0 10px' },
+      'App tắt, lưu tài khoản đang mở, rồi mở lại ở màn hình đăng nhập. Đăng nhập tài khoản mới (vd caonguyenhuy23@gmail.com), sau đó bấm “Lưu tài khoản + đồng bộ phiên”.'),
+    el('button', { onclick: () => appSwitch('new', 'tài khoản mới') }, 'Đăng xuất & thêm tài khoản')));
 }
 
 function renderProjects() {
@@ -403,10 +495,12 @@ async function load() {
   const wasOffline = offline;
   state = next;
   setOffline(false);
-  renderAccounts(); renderProjects(); renderList(); renderLimits();
+  renderAppAccounts(); renderAccounts(); renderProjects(); renderList(); renderLimits();
   const n = state.sessions.filter((s) => s.running).length;
   const d = state.desktop || {};
-  const app = !d.ok ? 'không thấy app desktop' : (d.running ? `app desktop đang mở · tài khoản ${d.active || 'chưa rõ'}` : 'app desktop đang tắt');
+  const ac = state.appAccounts?.current;
+  const appWho = d.active || (ac?.account ? accName({ ...ac, accountUuid: ac.account }) : 'chưa rõ');
+  const app = !d.ok ? 'không thấy app desktop' : (d.running ? `app desktop đang mở · ${appWho}` : 'app desktop đang tắt');
   $('#updated').textContent = `${state.sessions.length} phiên · ${n} đang chạy · ${app} · cập nhật ${new Date().toLocaleTimeString('vi-VN')}`;
   if (wasOffline) toast('Đã kết nối lại server');
 }

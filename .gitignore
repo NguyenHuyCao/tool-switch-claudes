@@ -6,3 +6,4 @@ ui/server.log.1
 backups/
 *.kc-tmp
 node_modules/
+.idea/

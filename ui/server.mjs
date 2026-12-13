@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { trackLimit, isActive } from './limit.mjs';
+import { createDesktopVault } from './desktop-accounts.mjs';
 
 const HOME = os.homedir();
 const BASE = path.join(HOME, '.claude');
@@ -55,12 +56,21 @@ function profileDir(name) { return name === 'a' ? BASE : path.join(HOME, `.claud
 
 function readJson(p) { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } }
 
+const SHARED = ['projects', 'agents', 'commands', 'skills'];
+
+// Chi nhan thu muc ~/.claude-<ten> do kc tao (co dau .kc-profile, junction dung chung hoac da dang nhap).
+// Thu muc cua app khac trung tien to (vd ~/.claude-code-gui cua mot GUI khac) khong phai tai khoan.
+function isKcProfileDir(dir) {
+  if (fs.existsSync(path.join(dir, '.kc-profile')) || fs.existsSync(path.join(dir, '.credentials.json'))) return true;
+  return SHARED.some((s) => { try { return fs.lstatSync(path.join(dir, s)).isSymbolicLink(); } catch { return false; } });
+}
+
 function listProfiles() {
   const names = ['a'];
   for (const d of fs.readdirSync(HOME, { withFileTypes: true })) {
     if (d.isDirectory() && d.name.startsWith('.claude-')) {
       const n = d.name.slice(8);
-      if (NAME_RE.test(n)) names.push(n);
+      if (NAME_RE.test(n) && isKcProfileDir(path.join(HOME, d.name))) names.push(n);
     }
   }
   return names.map((name) => {
@@ -69,7 +79,7 @@ function listProfiles() {
       || (name === 'a' ? readJson(path.join(HOME, '.claude.json'))?.oauthAccount : null) || {};
     let shared = null;
     if (name !== 'a') {
-      shared = ['projects', 'agents', 'commands', 'skills'].filter((s) => {
+      shared = SHARED.filter((s) => {
         try { return fs.lstatSync(path.join(dir, s)).isSymbolicLink(); } catch { return false; }
       }).length;
     }
@@ -183,6 +193,91 @@ function moveDesktopSession(cliId, target) {
 }
 
 function httpError(code, msg) { const e = new Error(msg); e.status = code; return e; }
+
+// ---------- tai khoan da luu cua app desktop (doi 1 cham, phien di theo) ----------
+// Kho nam ngoai repo, chi tren may nay: ~/.kc-vault/desktop/<accountUuid>/
+const VAULT_DIR = path.join(HOME, '.kc-vault', 'desktop');
+function vault() {
+  const app = appDataDir();
+  if (!app) throw httpError(409, 'Không thấy dữ liệu của app Claude desktop trên máy này');
+  return createDesktopVault({ appDir: app, vaultDir: VAULT_DIR, sessionBackupDir: BACKUP_DIR, log });
+}
+
+function appAccountsState(profiles) {
+  const app = appDataDir();
+  if (!app) return { ok: false, saved: [], current: null };
+  const v = createDesktopVault({ appDir: app, vaultDir: VAULT_DIR, sessionBackupDir: BACKUP_DIR });
+  const emailOf = (uuid) => profiles.find((p) => p.accountUuid === uuid)?.email || null;
+  const cur = v.current();
+  const saved = v.list().map((s) => ({ ...s, email: emailOf(s.accountUuid) }));
+  const curSaved = saved.find((s) => s.accountUuid === cur.account);
+  return { ok: true, saved, busy: switching,
+    current: { ...cur, label: curSaved?.label || null, email: emailOf(cur.account), saved: !!curSaved,
+      elsewhere: cur.org ? v.countElsewhere(cur.account, cur.org) : null } };
+}
+
+// Chay restart-app.ps1 -Mode stop|start va doi xong.
+function runAppScript(mode) {
+  return new Promise((resolve, reject) => {
+    // KHONG detached: PowerShell 5.1 khong co console thi thoat ngay (da do thuc te).
+    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(HERE, '..', 'restart-app.ps1'), '-Mode', mode],
+      { windowsHide: true, stdio: 'ignore' });
+    const t = setTimeout(() => { ps.kill(); reject(new Error(`restart-app ${mode} quá 40 giây`)); }, 40000);
+    ps.on('error', (e) => { clearTimeout(t); reject(e); });
+    ps.on('exit', (c) => { clearTimeout(t); c === 0 ? resolve() : reject(new Error(`restart-app ${mode} lỗi (mã ${c}) — xem ui\\server.log`)); });
+  });
+}
+
+let switching = false;
+
+// target: accountUuid da luu, 'new' (dang xuat de dang nhap tai khoan khac), hoac tai khoan dang mo (= chi dong bo phien).
+async function appSwitch(target, { dryRun = false, sync = true } = {}) {
+  if (switching) throw httpError(409, 'Đang chuyển tài khoản — đợi xong');
+  const v = vault();
+  const cur = v.current();
+  const saved = v.list();
+  const toSaved = saved.find((s) => s.accountUuid === target);
+  if (target !== 'new' && target !== cur.account && !toSaved?.complete) throw httpError(400, 'Không có bản lưu của tài khoản này');
+  const dest = target === 'new' ? null : (target === cur.account ? { acc: cur.account, org: cur.org } : { acc: target, org: toSaved.orgUuid });
+  const plan = {
+    from: cur.account, to: target, saveCurrent: !!(cur.account && cur.signedIn),
+    sessions: dest?.org && sync ? v.syncSessions(dest.acc, dest.org, { dryRun: true }) : null,
+  };
+  if (dryRun) return { dryRun: true, ...plan };
+
+  switching = true;
+  try {
+    log('doi tai khoan app', (cur.account || '-').slice(0, 8), '->', target === 'new' ? 'moi' : target.slice(0, 8));
+    try {
+      await runAppScript('stop');
+      if (desktopRunning(appDataDir())) throw new Error('App vẫn đang giữ file, chưa tắt hẳn');
+    } catch (e) {
+      await runAppScript('start').catch(() => {});
+      throw httpError(500, 'Không tắt được app nên chưa đổi gì: ' + e.message);
+    }
+    const bk = v.backupAuth();
+    let result;
+    try {
+      const profiles = listProfiles();
+      const labelOf = (uuid) => profiles.find((p) => p.accountUuid === uuid)?.email || null;
+      const savedNow = v.save(labelOf(cur.account));
+      let to = null;
+      if (target === 'new') v.clear();
+      else if (target !== cur.account) to = v.restore(target);
+      const acc = target === 'new' ? null : target;
+      const org = target === cur.account ? cur.org : to?.orgUuid;
+      const sessions = acc && org && sync ? v.syncSessions(acc, org) : null;
+      result = { ok: true, saved: savedNow?.accountUuid || null, to: target, sessions };
+    } catch (e) {
+      log('doi tai khoan loi, lui lai', e);
+      try { v.rollback(bk); } catch (e2) { log('lui lai loi', e2); }
+      await runAppScript('start').catch((e3) => log('mo lai app loi', e3));
+      throw httpError(500, 'Đổi tài khoản lỗi, đã trả lại như cũ: ' + e.message);
+    }
+    await runAppScript('start');
+    return result;
+  } finally { switching = false; }
+}
 
 // ---------- phien dang chay ----------
 function alive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }
@@ -398,7 +493,9 @@ const server = http.createServer(async (req, res) => {
       const profiles = listProfiles();
       const di = desktopInfo();
       const desktop = { ok: di.ok, running: !!di.running, active: profiles.find((p) => p.accountUuid === di.activeAccount)?.name || null };
-      return send(res, 200, { profiles, desktop, sessions: await listSessions(), kc: KC });
+      let appAccounts = { ok: false, saved: [], current: null };
+      try { appAccounts = appAccountsState(profiles); } catch (e) { log('doc tai khoan app loi', e); }
+      return send(res, 200, { profiles, desktop, appAccounts, sessions: await listSessions(), kc: KC });
     }
 
     // Moi thao tac co tac dung phu: can token + cung nguon goc
@@ -452,6 +549,23 @@ const server = http.createServer(async (req, res) => {
       const ps = spawn('powershell.exe', args, { windowsHide: true, stdio: 'ignore' });
       ps.on('error', (e) => log('restart-app spawn loi', e));
       ps.on('exit', (c) => log('restart-app ket thuc, ma', c));
+      return send(res, 200, { ok: true });
+    }
+    if (url.pathname === '/api/app-switch') {
+      // Tat app -> luu dang nhap hien tai -> nap tai khoan dich (hoac dang xuat cho tai khoan moi) -> don phien -> mo app.
+      const t = body.target;
+      if (t !== 'new' && !UUID_RE.test(t || '')) return send(res, 400, { error: 'Tài khoản đích không hợp lệ' });
+      return send(res, 200, await appSwitch(t, { dryRun: body.dryRun === true, sync: body.sync !== false }));
+    }
+    if (url.pathname === '/api/app-label') {
+      if (!UUID_RE.test(body.account || '')) return send(res, 400, { error: 'Mã tài khoản không hợp lệ' });
+      vault().setLabel(body.account, body.label);
+      return send(res, 200, { ok: true });
+    }
+    if (url.pathname === '/api/app-forget') {
+      if (!UUID_RE.test(body.account || '')) return send(res, 400, { error: 'Mã tài khoản không hợp lệ' });
+      if (switching) return send(res, 409, { error: 'Đang chuyển tài khoản — đợi xong' });
+      vault().forget(body.account);
       return send(res, 200, { ok: true });
     }
     if (url.pathname === '/api/open-app') {
