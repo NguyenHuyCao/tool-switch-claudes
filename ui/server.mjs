@@ -290,8 +290,33 @@ function autoSaveApp() {
   try {
     const v = createDesktopVault({ appDir: app, vaultDir: VAULT_DIR, sessionBackupDir: BACKUP_DIR, log });
     const acc = v.current().account;
-    v.autoSave(listProfiles().find((p) => p.accountUuid === acc)?.email || null);
+    const r = v.autoSave(listProfiles().find((p) => p.accountUuid === acc)?.email || null);
+    if (r?.firstSave) autoSyncAfterLogin(v, r).catch((e) => log('tu dong bo phien loi', e));
   } catch (e) { log('tu luu dang nhap app loi', e); }
+}
+
+// Vua dang nhap tai khoan moi trong app (hoac dang nhap lai sau Log out): phien cu con nam o tai khoan khac nen app
+// khong hien. Tu dong bo ngay (tat app, don phien, mo lai) - tru khi app dang co phien chay thi chi nhac, khong cat ngang.
+async function autoSyncAfterLogin(v, { accountUuid: acc, orgUuid: org }) {
+  if (!org) return;
+  const n = v.countElsewhere(acc, org);
+  if (!n) return;
+  const busy = [...runningMap().values()].some((x) => x.where === 'app desktop');
+  if (busy) {
+    log('dang nhap moi', acc.slice(0, 8), '- con', n, 'phien o tai khoan khac, app dang co phien chay nen chi nhac');
+    toastWin('Có phiên chưa hiện trong app', `${n} phiên đang ở tài khoản khác. Dừng phiên đang chạy rồi bấm “Đồng bộ phiên” trên trang quản lý.`);
+    return;
+  }
+  log('dang nhap moi', acc.slice(0, 8), '- tu dong bo', n, 'phien');
+  toastWin('Đang đồng bộ phiên', `Vừa đăng nhập tài khoản mới: app sẽ tắt và mở lại để hiện ${n} phiên cũ.`);
+  try {
+    const res = await appSwitch(acc);
+    const moved = res?.sessions?.moved ?? n;
+    toastWin('Đã đồng bộ phiên', `Các phiên cũ đã hiện ở tài khoản vừa đăng nhập (${moved} phiên).`);
+  } catch (e) {
+    log('tu dong bo phien sau dang nhap loi', e);
+    toastWin('Chưa đồng bộ được phiên', 'Mở trang quản lý và bấm “Đồng bộ phiên”. ' + (e.message || ''));
+  }
 }
 autoSaveApp();
 setInterval(autoSaveApp, 15 * 1000).unref();

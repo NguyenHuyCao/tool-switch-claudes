@@ -263,3 +263,25 @@ test('autoSave: luu khi token doi, khong ghi lai khi khong doi, chiu duoc Cookie
   assert.equal(saved.keys['oauth:tokenCache'], 'TOKEN-A-moi');
   assert.equal(fs.readFileSync(path.join(t.root, 'vault', A, 'Cookies'), 'utf8'), 'COOKIES-A', 'giu ban cookie cu');
 });
+
+test('autoSave: danh dau firstSave khi dang nhap tai khoan moi / dang nhap lai, de server tu dong bo phien', () => {
+  const t = setup();
+  t.put(B, OB, sid(1)); // phien cu nam o tai khoan B
+  const r1 = t.v.autoSave('a@x.vn');
+  assert.equal(r1.firstSave, true, 'lan dau luu A = vua dang nhap moi');
+  assert.equal(t.v.countElsewhere(r1.accountUuid, r1.orgUuid), 1, 'co 1 phien can don ve A');
+  // token lam moi binh thuong -> khong phai dang nhap moi
+  const cfg = t.cfgNow(); cfg['oauth:tokenCache'] = 'TOKEN-A-2';
+  fs.writeFileSync(path.join(t.appDir, 'config.json'), JSON.stringify(cfg));
+  assert.equal(t.v.autoSave().firstSave, false);
+  // Log out roi dang nhap lai -> lai la firstSave
+  const out = t.cfgNow(); delete out['oauth:tokenCache']; out['oauth:everydayRevokeOwed'] = 'x';
+  fs.writeFileSync(path.join(t.appDir, 'config.json'), JSON.stringify(out));
+  assert.equal(t.v.autoSave(), null);
+  const back = t.cfgNow(); delete back['oauth:everydayRevokeOwed']; back['oauth:tokenCache'] = 'TOKEN-A-3';
+  fs.writeFileSync(path.join(t.appDir, 'config.json'), JSON.stringify(back));
+  assert.equal(t.v.autoSave().firstSave, true);
+  // dong bo xong thi khong con phien o noi khac
+  t.v.syncSessions(A, OA);
+  assert.equal(t.v.countElsewhere(A, OA), 0);
+});

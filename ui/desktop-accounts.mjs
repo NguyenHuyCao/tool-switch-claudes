@@ -182,7 +182,11 @@ export function createDesktopVault({ appDir, vaultDir, sessionBackupDir, log = (
     const org = UUID_RE.test(cfg.lastActiveOrgUuid || '') ? cfg.lastActiveOrgUuid : null;
     const keys = Object.fromEntries(Object.entries(cfg).filter(([k]) => isAuthKey(k)));
     if (hasTokens(a?.keys) && !m.needsLogin && m.tokenHash === tokenHash(keys) && (m.orgUuid || null) === org) return null;
-    return save(defaultLabel, { live: true });
+    // firstSave = tai khoan chua tung co ban luu dung duoc (vua dang nhap moi, hoac dang nhap lai sau Log out):
+    // luc do phien cua app thuong con nam o tai khoan cu -> server tu dong bo.
+    const firstSave = !hasTokens(a?.keys) || !!m.needsLogin;
+    const r = save(defaultLabel, { live: true });
+    return r && { ...r, firstSave };
   }
 
   function restore(uuid) {
