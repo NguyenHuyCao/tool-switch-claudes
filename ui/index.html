@@ -318,10 +318,10 @@ function usageBlock(org) {
 }
 // Canh bao chi phi khi tiep tuc mot phien dai o tai khoan khac: cache khong dung chung giua tai khoan
 // (va tu het han sau vai phut khong dung), nen luot dau doc lai ca ngu canh, tinh vao han muc tai khoan moi.
-function costNote(s, profileName) {
+function costNote(s, profileName, org) {
   if (!(s.ctx >= BIG_CTX)) return '';
   const p = state.profiles.find((x) => x.name === profileName);
-  const u = usageOf(p?.orgUuid);
+  const u = usageOf(org || p?.orgUuid);
   return `\n\nTốn lượt: phiên này có ngữ cảnh ~${fmtTok(s.ctx)} token. Lượt đầu ở tài khoản ${profileName} phải đọc lại toàn bộ `
     + '(bộ nhớ đệm không dùng chung giữa các tài khoản). Nên gõ /compact ngay ở lượt đầu, hoặc mở phiên mới kèm bản tóm tắt.'
     + (u ? `\nHạn mức ${profileName}: 5 giờ ${u.fh}% · 7 ngày ${u.sd ?? '—'}%` + (u.stale ? ' (số cũ)' : '') : '');
@@ -344,6 +344,14 @@ function suggestBox(curOrg) {
 
 // ---------- app desktop: tai khoan da luu, doi 1 cham ----------
 const short = (u) => (u || '').slice(0, 8);
+// Tai khoan app co the chon lam dich "Chuyen sang app": cac tai khoan da luu + tai khoan dang mo (neu chua luu).
+function appTargets() {
+  const A = state.appAccounts || {};
+  const out = (A.saved || []).map((a) => ({ ...a }));
+  const c = A.current;
+  if (c?.account && !out.some((a) => a.accountUuid === c.account)) out.push({ accountUuid: c.account, orgUuid: c.org, label: c.label, email: c.email });
+  return out;
+}
 function accName(a) { return a ? (a.label || a.email || 'Tài khoản ' + short(a.accountUuid || a.account)) : 'chưa rõ'; }
 
 async function appSwitch(target, targetName) {
@@ -465,26 +473,45 @@ function renderList() {
 
   for (const s of rows.slice(0, 150)) {
     const run = s.running;
-    // Mac dinh: tai khoan app desktop dang dung (thuong la tai khoan con luot).
+    // O chon gom 2 nhom: tai khoan app (chi can dang nhap app - dung cho "Chuyen sang app") va ho so terminal.
+    // Mac dinh: tai khoan app dang mo; khong co thi ho so terminal nhu cu.
+    const apps = appTargets();
     const active = logged.find((p) => p.name === state.desktop?.active);
-    const def = chosen[s.id] || (active || logged.find((p) => p.name !== 'a') || logged[0] || {}).name || 'a';
-    const sel = el('select', { 'aria-label': 'Chọn tài khoản cho phiên ' + s.title, onchange: (e) => { chosen[s.id] = e.target.value; } },
-      ...state.profiles.map((p) => el('option', { value: p.name, disabled: !p.loggedIn, selected: p.name === def },
-        p.name + (p.email ? ' · ' + p.email.split('@')[0] : '') + (p.loggedIn ? '' : ' (chưa đăng nhập)'))));
-    const pick = () => sel.value;
+    const defProfile = (active || logged.find((p) => p.name !== 'a') || logged[0] || {}).name || 'a';
+    const curApp = state.appAccounts?.current?.account;
+    const defVal = chosen[s.id] || (curApp && s.desktop ? 'app:' + curApp : 'p:' + defProfile);
+    const sel = el('select', { 'aria-label': 'Chọn tài khoản cho phiên ' + s.title,
+        onchange: (e) => { chosen[s.id] = e.target.value; renderList(); } },
+      apps.length ? el('optgroup', { label: 'Tài khoản app (chỉ cần đăng nhập app)' },
+        ...apps.map((a) => el('option', { value: 'app:' + a.accountUuid, selected: 'app:' + a.accountUuid === defVal },
+          accName(a) + (a.accountUuid === curApp ? ' (đang mở)' : '')))) : null,
+      el('optgroup', { label: 'Hồ sơ terminal' },
+        ...state.profiles.map((p) => el('option', { value: 'p:' + p.name, disabled: !p.loggedIn, selected: 'p:' + p.name === defVal },
+          p.name + (p.email ? ' · ' + p.email.split('@')[0] : '') + (p.loggedIn ? '' : ' (chưa đăng nhập)')))));
+    const val = sel.value || defVal;
+    const appAcc = val.startsWith('app:') ? val.slice(4) : null;
+    // Ho so terminal dung cho "Mo o terminal" / "Phien moi" / "Chep lenh": chon tai khoan app thi lay ho so terminal
+    // cung tai khoan (neu co), khong co thi cac nut do tat.
+    const term = appAcc ? (logged.find((p) => p.accountUuid === appAcc) || {}).name || null : val.slice(2);
+    const who = appAcc ? accName(apps.find((a) => a.accountUuid === appAcc)) : term;
+    const whoOrg = appAcc ? apps.find((a) => a.accountUuid === appAcc)?.orgUuid : state.profiles.find((p) => p.name === term)?.orgUuid;
+    const moveTarget = appAcc ? { account: appAcc } : { profile: term };
+    const noTerm = term ? '' : 'Tài khoản app này chưa có hồ sơ terminal — chọn một hồ sơ terminal trong ô bên trái';
 
     const runBadge = run
       ? el('span', { class: 'badge b-run', title: `pid ${run.pid}` }, `Đang chạy · ${run.where} · ${run.status === 'busy' ? 'đang làm' : 'đang chờ'}`)
       : (s.cwdExists ? el('span', { class: 'badge b-ok' }, 'Đã dừng — mở tiếp được') : el('span', { class: 'badge b-bad' }, 'Thư mục đã bị xoá'));
     const appBadge = s.desktop
       ? el('span', { class: 'badge b-app', title: 'Phiên này nằm trong danh sách của app desktop ở tài khoản này' },
-          'Trong app: ' + (s.desktop.owner ? 'tài khoản ' + s.desktop.owner : 'tài khoản khác'))
+          'Trong app: ' + (s.desktop.account === curApp ? 'tài khoản đang mở'
+            : (apps.find((a) => a.accountUuid === s.desktop.account) ? accName(apps.find((a) => a.accountUuid === s.desktop.account))
+            : (s.desktop.owner ? 'tài khoản ' + s.desktop.owner : 'tài khoản khác'))))
       : el('span', { class: 'badge b-warn', title: 'Phiên tạo ở terminal — app desktop không có nó' }, 'Chỉ ở terminal');
     const limitBadge = s.limit ? el('span', { class: 'badge b-limit', title: s.limit.text || '' }, limitLabel(s.limit)) : null;
     const statusBadge = el('span', { class: 'badges' }, limitBadge, appBadge, runBadge);
 
     const gitBox = el('span', { class: 'git muted' }, gitCache[s.id] || '');
-    const resumeCmd = `cd /d ${cmdQuote(s.cwd || '')} && ${cmdQuote(state.kc)} ${def} --resume ${s.id}`;
+    const resumeCmd = `cd /d ${cmdQuote(s.cwd || '')} && ${cmdQuote(state.kc)} ${term || defProfile} --resume ${s.id}`;
     const parkCmd = `cd /d ${cmdQuote(s.cwd || '')} && node scripts/claude/kctx.mjs park ${cmdQuote(s.title.replace(/"/g, ''))} "<bước tiếp theo>"`;
 
     const copy = async (text, what) => { try { await navigator.clipboard.writeText(text); toast('Đã chép ' + what); } catch { prompt('Chép lệnh:', text); } };
@@ -509,36 +536,36 @@ function renderList() {
           onclick: async () => {
             try {
               // Chay thu truoc: cho thay ca cay phien (cha, con, chau) se di cung, roi moi chuyen that.
-              const plan = await post('/api/move', { id: s.id, profile: pick(), dryRun: true });
-              if (plan.already) { showMoved(s, pick(), plan); return; }
+              const plan = await post('/api/move', { id: s.id, ...moveTarget, dryRun: true });
+              if (plan.already) { showMoved(s, who, plan); return; }
               const fam = plan.family || [];
               const names = fam.slice(0, 12).map((m) => '- ' + (m.title || m.localId) + (m.here ? ' (đã ở đó)' : '')).join('\n');
               const extra = [plan.backlog ? `${plan.backlog} việc chờ` : '', plan.waiting ? `${plan.waiting} tin nhắn đang chờ gửi` : '']
                 .filter(Boolean).join(', ');
-              const msg = `Chuyển sang tài khoản ${pick()} trong app?\n\n`
+              const msg = `Chuyển sang tài khoản ${who} trong app?\n\n`
                 + (fam.length > 1 ? `Phiên này nằm trong một cây ${fam.length} phiên (cha / con / tách nhánh). Cả cây đi cùng để app hiện đúng như cũ:\n` : '')
                 + names + (fam.length > 12 ? `\n… và ${fam.length - 12} phiên nữa` : '')
                 + (extra ? `\n\nĐi kèm: ${extra}.` : '')
-                + costNote(s, pick())
+                + costNote(s, who, whoOrg)
                 + '\n\nCó bản sao trước khi chuyển; lỗi giữa chừng thì tự trả lại như cũ.';
               if (!confirm(msg)) return;
-              const r = await post('/api/move', { id: s.id, profile: pick() });
+              const r = await post('/api/move', { id: s.id, ...moveTarget });
               await load();
-              showMoved(s, pick(), r);
+              showMoved(s, who, r);
             } catch (e) { toast(e.message, true); }
           } }, 'Chuyển sang app') : null,
-        s.desktop && state.desktop?.running && s.desktop.owner && s.desktop.owner === state.desktop.active
+        s.desktop && state.desktop?.running && curApp && s.desktop.account === curApp
           ? el('button', { disabled: !!run, title: 'Mở phiên này trong app desktop',
               onclick: async () => { try { await post('/api/open-app', { id: s.id }); toast('Đã gửi lệnh mở trong app'); } catch (e) { toast(e.message, true); } } }, 'Mở trong app')
           : null,
-        el('button', { class: s.desktop ? '' : 'primary', disabled: !!run || !s.cwdExists,
-          title: run ? 'Phiên đang chạy — dừng nó trước' : 'Mở lại phiên này trong cửa sổ terminal bằng tài khoản đã chọn',
+        el('button', { class: s.desktop ? '' : 'primary', disabled: !!run || !s.cwdExists || !term,
+          title: run ? 'Phiên đang chạy — dừng nó trước' : (noTerm || 'Mở lại phiên này trong cửa sổ terminal bằng tài khoản đã chọn'),
           onclick: async () => {
-            const note = costNote(s, pick());
-            if (note && !confirm(`Mở tiếp phiên “${s.title}” ở terminal bằng tài khoản ${pick()}?` + note)) return;
-            try { await post('/api/open', { id: s.id, profile: pick() }); toast('Đã mở cửa sổ terminal (tài khoản ' + pick() + ') — xem thanh tác vụ'); setTimeout(load, 5000); } catch (e) { toast(e.message, true); } } }, 'Mở ở terminal'),
-        el('button', { disabled: !s.cwdExists, title: 'Phiên mới, cùng thư mục',
-          onclick: async () => { try { await post('/api/new', { id: s.id, profile: pick() }); toast('Đã mở phiên mới'); } catch (e) { toast(e.message, true); } } }, 'Phiên mới ở đây'),
+            const note = costNote(s, term, whoOrg);
+            if (note && !confirm(`Mở tiếp phiên “${s.title}” ở terminal bằng tài khoản ${term}?` + note)) return;
+            try { await post('/api/open', { id: s.id, profile: term }); toast('Đã mở cửa sổ terminal (tài khoản ' + term + ') — xem thanh tác vụ'); setTimeout(load, 5000); } catch (e) { toast(e.message, true); } } }, 'Mở ở terminal'),
+        el('button', { disabled: !s.cwdExists || !term, title: noTerm || 'Phiên mới, cùng thư mục',
+          onclick: async () => { try { await post('/api/new', { id: s.id, profile: term }); toast('Đã mở phiên mới'); } catch (e) { toast(e.message, true); } } }, 'Phiên mới ở đây'),
         el('button', { disabled: !s.cwdExists, onclick: async () => {
           gitBox.textContent = 'đang xem git…';
           try { const g = await post('/api/git', { id: s.id });
@@ -547,7 +574,7 @@ function renderList() {
           gitBox.textContent = gitCache[s.id];
         } }, 'Git'),
         el('button', { disabled: !s.cwdExists, onclick: async () => { try { await post('/api/folder', { id: s.id }); } catch (e) { toast(e.message, true); } } }, 'Thư mục'),
-        el('button', { onclick: () => copy(resumeCmd.replace(` ${def} --resume`, ` ${pick()} --resume`), 'lệnh mở tiếp') }, 'Chép lệnh'),
+        el('button', { disabled: !term, title: noTerm, onclick: () => copy(resumeCmd, 'lệnh mở tiếp') }, 'Chép lệnh'),
         el('button', { disabled: !s.cwdExists, onclick: () => copy(parkCmd, 'lệnh ghi việc dở') }, 'Chép lệnh ghi việc dở'),
         gitBox)));
   }
@@ -568,7 +595,7 @@ async function restartApp() {
 function showMoved(s, profile, r) {
   const box = $('#moved');
   const p = state.profiles.find((x) => x.name === profile) || {};
-  const who = `tài khoản ${profile}${p.email ? ' (' + p.email + ')' : ''}`;
+  const who = `tài khoản ${profile}${p.email && p.email !== profile ? ' (' + p.email + ')' : ''}`;
   const steps = r.already
     ? [el('li', {}, 'Phiên đã thuộc ', el('b', {}, who), ' trong app.')]
     : r.appOnTarget

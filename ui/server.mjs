@@ -201,6 +201,19 @@ function vault() {
   return createDesktopVault({ appDir: app, vaultDir: VAULT_DIR, sessionBackupDir: BACKUP_DIR, log });
 }
 
+// Dich "chuyen sang app" la 1 tai khoan app (da luu, hoac dang mo) - khong can dang nhap terminal.
+// Tra ve cung dang voi ho so terminal ma moveDesktopFamily dung: { name, email, accountUuid, orgUuid }.
+function appTarget(uuid) {
+  if (!UUID_RE.test(uuid || '')) return null;
+  const v = vault();
+  const saved = v.list().find((a) => a.accountUuid === uuid);
+  const cur = v.current();
+  if (!saved && cur.account !== uuid) return null;
+  const email = saved?.label || listProfiles().find((p) => p.accountUuid === uuid)?.email || null;
+  return { name: email || 'Tài khoản ' + uuid.slice(0, 8), email, accountUuid: uuid,
+    orgUuid: saved?.orgUuid || (cur.account === uuid ? cur.org : null) };
+}
+
 function appAccountsState(profiles) {
   const app = appDataDir();
   if (!app) return { ok: false, saved: [], current: null };
@@ -623,10 +636,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/move') {
       // Chuyen phien cua app desktop sang tai khoan khac, roi (neu app dang o tai khoan do) mo luon.
+      // Dich: tai khoan app (body.account, khong can ho so terminal) hoac ho so terminal (body.profile, cach cu).
       const s = (await findSession(body.id));
-      const p = prof(body.profile);
+      const p = body.account ? appTarget(body.account) : prof(body.profile);
       if (!s) return send(res, 404, { error: 'Không tìm thấy phiên' });
-      if (!p) return send(res, 400, { error: 'Không có hồ sơ này' });
+      if (!p) return send(res, 400, { error: body.account ? 'Không có tài khoản app này' : 'Không có hồ sơ này' });
       if (!s.cwdExists) return send(res, 409, { error: 'Thư mục của phiên không còn tồn tại' });
       if (switching) return send(res, 409, { error: 'Đang đổi tài khoản app — đợi xong' });
       const r = moveDesktopFamily(s.id, p, { dryRun: body.dryRun === true });
