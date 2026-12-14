@@ -215,3 +215,51 @@ test('nap tai khoan chua luu thi bao loi, khong dong gi', () => {
   assert.throws(() => t.v.restore(B));
   assert.equal(fs.readFileSync(path.join(t.appDir, 'config.json'), 'utf8'), before);
 });
+
+test('Log out trong app (chi con oauth:everydayRevokeOwed): khong ghi de ban luu tot, danh dau can dang nhap lai', () => {
+  const t = setup();
+  t.v.save('a@x.vn');
+  const good = fs.readFileSync(path.join(t.root, 'vault', A, 'auth.json'), 'utf8');
+  // app Log out: xoa token, de lai dau "con no lenh huy"
+  const cfg = t.cfgNow(); delete cfg['oauth:tokenCache']; cfg['oauth:everydayRevokeOwed'] = 'x';
+  fs.writeFileSync(path.join(t.appDir, 'config.json'), JSON.stringify(cfg));
+  assert.equal(t.v.current().signedIn, false);
+  assert.equal(t.v.current().loggedOut, true);
+  assert.equal(t.v.save(), null);
+  assert.equal(fs.readFileSync(path.join(t.root, 'vault', A, 'auth.json'), 'utf8'), good, 'ban luu giu nguyen');
+  const a = t.v.list().find((x) => x.accountUuid === A);
+  assert.equal(a.complete, false); assert.equal(a.needsLogin, true); assert.equal(a.label, 'a@x.vn');
+  // dang nhap lai A -> tu luu, het "can dang nhap lai"
+  delete cfg['oauth:everydayRevokeOwed']; cfg['oauth:tokenCache'] = 'TOKEN-A2';
+  fs.writeFileSync(path.join(t.appDir, 'config.json'), JSON.stringify(cfg));
+  assert.ok(t.v.autoSave());
+  const a2 = t.v.list().find((x) => x.accountUuid === A);
+  assert.equal(a2.complete, true); assert.equal(a2.needsLogin, false); assert.equal(a2.label, 'a@x.vn');
+});
+
+test('ban luu chi co khoa rong (tu ban cu) bi coi la can dang nhap lai va restore tu choi', () => {
+  const t = setup();
+  fs.mkdirSync(path.join(t.root, 'vault', B), { recursive: true });
+  fs.writeFileSync(path.join(t.root, 'vault', B, 'auth.json'), JSON.stringify({ keys: { 'oauth:everydayRevokeOwed': 'x' }, lastActiveOrgUuid: OB }));
+  fs.writeFileSync(path.join(t.root, 'vault', B, 'meta.json'), JSON.stringify({ accountUuid: B, orgUuid: OB }));
+  assert.equal(t.v.list().find((x) => x.accountUuid === B).complete, false);
+  assert.throws(() => t.v.restore(B), /đăng nhập lại/);
+  assert.equal(t.cfgNow()['oauth:tokenCache'], 'TOKEN-A', 'khong dong vao dang nhap hien tai');
+});
+
+test('autoSave: luu khi token doi, khong ghi lai khi khong doi, chiu duoc Cookies bi khoa', () => {
+  const t = setup();
+  assert.ok(t.v.autoSave('a@x.vn'), 'lan dau thi luu');
+  const metaFile = path.join(t.root, 'vault', A, 'meta.json');
+  const before = fs.readFileSync(metaFile, 'utf8');
+  assert.equal(t.v.autoSave(), null, 'khong doi gi thi khong ghi');
+  assert.equal(fs.readFileSync(metaFile, 'utf8'), before);
+  // app lam moi token; Cookies dang bi khoa (gia lap: Cookies la thu muc -> chep loi)
+  const cfg = t.cfgNow(); cfg['oauth:tokenCache'] = 'TOKEN-A-moi';
+  fs.writeFileSync(path.join(t.appDir, 'config.json'), JSON.stringify(cfg));
+  fs.rmSync(path.join(t.appDir, 'Network', 'Cookies')); fs.mkdirSync(path.join(t.appDir, 'Network', 'Cookies'));
+  assert.ok(t.v.autoSave());
+  const saved = JSON.parse(fs.readFileSync(path.join(t.root, 'vault', A, 'auth.json'), 'utf8'));
+  assert.equal(saved.keys['oauth:tokenCache'], 'TOKEN-A-moi');
+  assert.equal(fs.readFileSync(path.join(t.root, 'vault', A, 'Cookies'), 'utf8'), 'COOKIES-A', 'giu ban cookie cu');
+});

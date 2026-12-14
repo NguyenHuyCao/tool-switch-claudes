@@ -45,6 +45,7 @@ button.primary:hover:not(:disabled) { filter: brightness(1.08); }
 .badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 99px; white-space: nowrap; }
 .b-ok { background: var(--ok-soft); color: var(--ok); }
 .b-warn { background: var(--warn-soft); color: var(--warn); }
+.warn-text { color: var(--warn); }
 .b-bad { background: var(--bad-soft); color: var(--bad); }
 .b-run { background: var(--accent-soft); color: var(--accent); }
 .b-limit { background: var(--bad); color: #fff; }
@@ -139,10 +140,10 @@ body.busy main button { pointer-events: none; opacity: .5; }
     <summary>Làm tiếp trong app desktop bằng tài khoản còn lượt</summary>
     <ol>
       <li>Để phiên đang làm <b>dừng hẳn</b> (chờ xong lượt hoặc hết lượt). Thẻ cam “Đang chạy” phải biến mất; nếu phiên đang mở ở terminal thì đóng cửa sổ đó.</li>
-      <li>Trong app desktop: <b>Log out</b> rồi đăng nhập tài khoản còn lượt (bước này bạn làm tay).</li>
-      <li>Ở đây, chọn tài khoản đó trên phiên cần làm tiếp rồi bấm <b>Chuyển sang app</b>.</li>
-      <li>Bấm <b>Khởi động lại app</b> (hiện ngay sau khi chuyển, hoặc nút ở dưới). Bấm X trên cửa sổ app chỉ ẩn xuống khay, chưa đủ. Mở lại xong, phiên có trong thanh bên, toàn bộ hội thoại còn nguyên. Gõ tiếp như bình thường.</li>
+      <li>Ở mục <b>App desktop — tài khoản đã lưu</b> phía trên, bấm <b>Chuyển sang</b> trên tài khoản còn lượt. App tự tắt, đổi tài khoản, đưa <b>mọi phiên</b> theo rồi mở lại.</li>
+      <li>Mở lại xong, phiên có trong thanh bên, toàn bộ hội thoại còn nguyên. Gõ tiếp như bình thường.</li>
     </ol>
+    <p class="small warn-text"><b>Đừng bấm Log out trong app.</b> Log out huỷ luôn đăng nhập ở máy chủ, nên bản lưu của tài khoản đó hết dùng được và lần sau chuyển sang sẽ phải đăng nhập lại.</p>
     <div class="actions" style="margin-bottom:8px"><button id="restartApp">Khởi động lại app Claude desktop</button></div>
     <p class="small muted">Phiên tạo ở terminal (thẻ “Chỉ ở terminal”) thì dùng <b>Mở ở terminal</b>. Các tác vụ chạy nền (test…) của phiên cũ không theo sang — nhắn phiên chạy lại. Bản sao file trước mỗi lần chuyển nằm ở <code>%USERPROFILE%\claude-switch\backups</code>.</p>
   </details>
@@ -266,6 +267,7 @@ async function appSwitch(target, targetName) {
   if (busy.length) lines.push(`${busy.length} phiên đang chạy trong app sẽ dừng giữa chừng (hội thoại vẫn còn):\n- ` + busy.map((s) => s.title).join('\n- '));
   if (plan.saveCurrent) lines.push('Lưu đăng nhập hiện tại: ' + accName(A.current) + (A.current.saved ? ' (cập nhật bản lưu)' : ' (lưu lần đầu)'));
   if (target === 'new') lines.push('Đăng xuất để bạn đăng nhập tài khoản mới. Đăng nhập xong, bấm "Đồng bộ phiên" để đưa toàn bộ phiên sang tài khoản đó.');
+  else if (plan.relogin) lines.push(`Bản lưu của ${targetName} đã hết hiệu lực (tài khoản này từng bị Log out trong app). App sẽ mở ở màn hình đăng nhập: hãy đăng nhập đúng ${targetName}. Phiên được dồn sẵn nên đăng nhập xong là thấy ngay, và tool tự lưu lại đăng nhập mới.`);
   else if (target !== A.current.account) lines.push('Đăng nhập lại: ' + targetName);
   if (plan.sessions) lines.push(plan.sessions.moved || plan.sessions.duplicatesRemoved
     ? `Dồn phiên: ${plan.sessions.moved} phiên chuyển về ${targetName}` + (plan.sessions.duplicatesRemoved ? `, bỏ ${plan.sessions.duplicatesRemoved} bản trùng` : '') + ` (tổng ${plan.sessions.total}, có bản sao lưu trước khi dồn)`
@@ -278,7 +280,8 @@ async function appSwitch(target, targetName) {
     const r = await post('/api/app-switch', { target });
     const s = r.sessions;
     toast(target === 'new' ? 'Xong — app đang ở màn hình đăng nhập, hãy đăng nhập tài khoản mới'
-      : 'Xong — app đã mở bằng ' + targetName + (s ? ` · ${s.moved} phiên vừa dồn về` : ''), false, 8000);
+      : r.relogin ? `Xong — app đang ở màn hình đăng nhập: đăng nhập ${targetName}` + (s ? ` · ${s.total} phiên đã chờ sẵn` : '')
+      : 'Xong — app đã mở bằng ' + targetName + (s ? ` · ${s.moved} phiên vừa dồn về` : ''), false, 10000);
   } catch (e) { toast(e.message, true); }
   document.body.classList.remove('busy');
   await load();
@@ -290,12 +293,16 @@ function renderAppAccounts() {
   if (!A?.ok) return;
   const cur = A.current || {};
   const curName = cur.account ? accName({ ...cur, accountUuid: cur.account }) : null;
+  const waitingFor = cur.account ? A.saved.find((s) => s.accountUuid === cur.account) : null;
   const info = !cur.signedIn || !cur.account
     ? el('div', {}, el('div', { class: 'who' }, 'App chưa đăng nhập'),
-        el('div', { class: 'small muted' }, 'Đăng nhập trong app, rồi bấm “Đồng bộ phiên” để lưu tài khoản và đưa toàn bộ phiên về đó.'))
+        el('div', { class: 'small muted' }, waitingFor
+          ? `Hãy đăng nhập ${accName(waitingFor)} trong app — phiên của tài khoản này đã chờ sẵn. Đăng nhập xong tool tự lưu, không cần bấm gì.`
+          : 'Đăng nhập trong app. Tool tự lưu tài khoản; nếu có phiên ở tài khoản khác thì bấm “Đồng bộ phiên”.'))
     : el('div', {},
         el('div', { class: 'who' }, 'App đang mở: ', curName, ' ',
-          cur.saved ? el('span', { class: 'badge b-ok' }, 'Đã lưu') : el('span', { class: 'badge b-warn', title: 'Tự lưu ở lần chuyển tài khoản tới, hoặc bấm Đồng bộ phiên' }, 'Chưa lưu')),
+          cur.saved ? el('span', { class: 'badge b-ok', title: 'Tool tự cập nhật bản lưu mỗi khi app làm mới đăng nhập' }, 'Đã lưu')
+            : el('span', { class: 'badge b-warn', title: 'Tool sẽ tự lưu trong vài giây' }, 'Đang lưu…')),
         el('div', { class: 'small muted' }, cur.elsewhere == null ? 'Chưa biết tổ chức đang mở — mở một phiên trong app rồi làm mới.'
           : cur.elsewhere ? `${cur.elsewhere} phiên đang nằm ở tài khoản khác nên app không hiện.` : 'Mọi phiên của app đều đang hiện ở tài khoản này.'));
   const syncBtn = cur.account && cur.signedIn
@@ -310,12 +317,15 @@ function renderAppAccounts() {
     const name = accName(a);
     box.append(el('div', { class: 'card' + (isCur ? ' active' : '') },
       el('div', { class: 'acc-head' }, el('span', { class: 'acc-name', style: 'font-size:14px;font-family:inherit' }, name),
-        isCur ? el('span', { class: 'badge b-ok' }, 'Đang mở') : null),
+        isCur ? el('span', { class: 'badge b-ok' }, 'Đang mở')
+          : a.needsLogin ? el('span', { class: 'badge b-warn', title: 'Tài khoản này từng bị Log out trong app nên bản lưu hết hiệu lực' }, 'Cần đăng nhập lại') : null),
       el('div', { class: 'acc-mail small muted' }, (a.email && a.label && a.label !== a.email ? a.email + ' · ' : '') + 'mã ' + short(a.accountUuid) +
         (a.savedAt ? ' · lưu ' + ago(a.savedAt) : '')),
       el('div', { class: 'actions' },
-        el('button', { class: 'primary', disabled: isCur || !a.complete, title: a.complete ? 'Tắt app, đổi sang tài khoản này, đưa mọi phiên theo, mở lại' : 'Bản lưu thiếu',
-          onclick: () => appSwitch(a.accountUuid, name) }, 'Chuyển sang'),
+        el('button', { class: 'primary', disabled: isCur,
+          title: a.complete ? 'Tắt app, đổi sang tài khoản này, đưa mọi phiên theo, mở lại'
+            : 'Tắt app, dồn mọi phiên sang tài khoản này, mở app ở màn hình đăng nhập để bạn đăng nhập lại',
+          onclick: () => appSwitch(a.accountUuid, name) }, a.complete || isCur ? 'Chuyển sang' : 'Chuyển sang + đăng nhập'),
         el('button', { onclick: async () => {
           const v = prompt('Tên hiển thị (vd email):', a.label || a.email || '');
           if (v == null) return;
@@ -329,7 +339,7 @@ function renderAppAccounts() {
   box.append(el('div', { class: 'card dashed' },
     el('div', { class: 'acc-head' }, el('span', { class: 'acc-name' }, '+'), el('span', {}, 'Thêm tài khoản cho app')),
     el('div', { class: 'small muted', style: 'margin:6px 0 10px' },
-      'App tắt, lưu tài khoản đang mở, rồi mở lại ở màn hình đăng nhập. Đăng nhập tài khoản mới (vd caonguyenhuy23@gmail.com), sau đó bấm “Lưu tài khoản + đồng bộ phiên”.'),
+      'App tắt, lưu tài khoản đang mở, rồi mở lại ở màn hình đăng nhập. Đăng nhập tài khoản mới (vd caonguyenhuy23@gmail.com): tool tự lưu. Muốn mang phiên sang thì bấm “Đồng bộ phiên”.'),
     el('button', { onclick: () => appSwitch('new', 'tài khoản mới') }, 'Đăng xuất & thêm tài khoản')));
 }
 
@@ -458,8 +468,9 @@ function showMoved(s, profile, r) {
       ? [el('li', {}, 'App đang ở đúng ', el('b', {}, who), ' nhưng chỉ đọc danh sách phiên lúc khởi động: ',
            el('b', {}, 'thoát hẳn app'), ' (chuột phải biểu tượng Claude ở khay đồng hồ → Quit, hoặc File → Exit) rồi mở lại.'),
          el('li', {}, 'Phiên “', s.title, '” sẽ có trong thanh bên. Bấm vào và gõ tiếp như bình thường.')]
-      : [el('li', {}, 'Trong app desktop: ', el('b', {}, 'Log out'), ' rồi đăng nhập ', el('b', {}, who), '.'),
-         el('li', {}, 'Phiên “', s.title, '” sẽ có trong thanh bên. Nếu chưa thấy, thoát hẳn app và mở lại.')];
+      : [el('li', {}, 'Ở mục ', el('b', {}, 'App desktop — tài khoản đã lưu'), ' phía trên, bấm ', el('b', {}, 'Chuyển sang'), ' trên ', el('b', {}, who),
+           '. Nếu chưa có thẻ của tài khoản đó, dùng “Thêm tài khoản cho app”. ', el('b', {}, 'Đừng'), ' bấm Log out trong app.'),
+         el('li', {}, 'Phiên “', s.title, '” sẽ có trong thanh bên.')];
   const n = (r.family || []).length;
   const what = n > 1 ? `cả cây ${n} phiên (gồm “${s.title}”)` : 'phiên';
   const extra = [r.backlog ? `${r.backlog} việc chờ` : '', r.waiting ? `${r.waiting} tin nhắn đang chờ gửi` : ''].filter(Boolean).join(', ');

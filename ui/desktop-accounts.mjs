@@ -11,10 +11,16 @@
 // (noi dung hoi thoai o ~/.claude/projects, dung chung, khong dong toi).
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const LOCAL_RE = /^local_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const isAuthKey = (k) => k.startsWith('oauth:');
+// Chi 2 khoa nay la token that. Bam "Log out" trong app thi app xoa chung va de lai 'oauth:everydayRevokeOwed'
+// (token da bi huy o may chu) -> mot ban luu chi co khoa do la ban rong, nap vao app se hien man hinh dang nhap.
+export const TOKEN_KEYS = ['oauth:tokenCache', 'oauth:tokenCacheV2'];
+export const hasTokens = (obj) => !!obj && TOKEN_KEYS.some((k) => typeof obj[k] === 'string' && obj[k].length > 0);
+const tokenHash = (keys) => crypto.createHash('sha256').update(JSON.stringify(TOKEN_KEYS.map((k) => keys[k] || ''))).digest('hex').slice(0, 16);
 const COOKIE_FILES = ['Cookies', 'Cookies-journal'];
 const KEEP_AUTH_BACKUPS = 5;
 const KEEP_SESSION_BACKUPS = 20;
@@ -63,7 +69,8 @@ export function createDesktopVault({ appDir, vaultDir, sessionBackupDir, log = (
     const cfg = readJson(configFile) || {};
     const acc = UUID_RE.test(cfg.lastKnownAccountUuid || '') ? cfg.lastKnownAccountUuid : null;
     const org = UUID_RE.test(cfg.lastActiveOrgUuid || '') ? cfg.lastActiveOrgUuid : null;
-    return { account: acc, org, signedIn: Object.keys(cfg).some(isAuthKey) };
+    const signedIn = hasTokens(cfg);
+    return { account: acc, org, signedIn, loggedOut: !signedIn && Object.keys(cfg).some(isAuthKey) };
   }
 
   function list() {
@@ -71,9 +78,11 @@ export function createDesktopVault({ appDir, vaultDir, sessionBackupDir, log = (
     try { names = fs.readdirSync(vaultDir).filter((n) => UUID_RE.test(n)); } catch { return []; }
     return names.map((n) => {
       const m = readJson(path.join(accDir(n), 'meta.json')) || {};
+      const a = readJson(path.join(accDir(n), 'auth.json'));
+      const needsLogin = !hasTokens(a?.keys) || !!m.needsLogin;
       return { accountUuid: n, orgUuid: UUID_RE.test(m.orgUuid || '') ? m.orgUuid : null,
         label: typeof m.label === 'string' ? m.label : null, savedAt: m.savedAt || null,
-        complete: fs.existsSync(path.join(accDir(n), 'auth.json')) };
+        complete: !needsLogin, needsLogin, needsLoginAt: m.needsLoginAt || null };
     }).sort((a, b) => (a.label || a.accountUuid).localeCompare(b.label || b.accountUuid));
   }
 
@@ -116,33 +125,69 @@ export function createDesktopVault({ appDir, vaultDir, sessionBackupDir, log = (
     log('lui lai dang nhap app tu', path.basename(dir));
   }
 
-  // Luu dang nhap dang co vao kho cua tai khoan do. Khong co dang nhap (dang o man hinh login) thi bo qua,
-  // de khong bao gio ghi de mot ban luu tot bang ban rong.
-  function save(defaultLabel) {
+  function writeMeta(acc, patch) {
+    const metaFile = path.join(accDir(acc), 'meta.json');
+    const old = readJson(metaFile) || {};
+    const { defaultLabel, ...rest } = patch;
+    const m = { ...old, accountUuid: acc, ...rest };
+    m.label = old.label || defaultLabel || null;
+    if (!m.needsLogin) { delete m.needsLogin; delete m.needsLoginAt; }
+    fs.mkdirSync(accDir(acc), { recursive: true });
+    writeAtomic(metaFile, JSON.stringify(m, null, 2));
+  }
+
+  // App da "Log out" tai khoan nay (token bi huy o may chu): ban luu cu cung khong dung duoc nua.
+  function markLoggedOut(acc) {
+    if (!UUID_RE.test(acc || '') || !fs.existsSync(accDir(acc))) return;
+    if ((readJson(path.join(accDir(acc), 'meta.json')) || {}).needsLogin) return;
+    writeMeta(acc, { needsLogin: true, needsLoginAt: Date.now() });
+    log('tai khoan app da bi Log out trong app, can dang nhap lai', acc.slice(0, 8));
+  }
+
+  // Luu dang nhap dang co vao kho cua tai khoan do. Chi luu khi co token that: dang o man hinh dang nhap, hoac
+  // app vua "Log out" (chi con oauth:everydayRevokeOwed) thi KHONG ghi de ban luu - chi danh dau can dang nhap lai.
+  // live = app dang chay: Cookies bi app khoa, chep duoc thi chep, khong thi giu ban cookie cu.
+  function save(defaultLabel, { live = false } = {}) {
     const { cfg } = readConfig();
     const acc = cfg.lastKnownAccountUuid;
+    if (!UUID_RE.test(acc || '')) return null;
+    if (!hasTokens(cfg)) { if (Object.keys(cfg).some(isAuthKey)) markLoggedOut(acc); return null; }
     const keys = Object.fromEntries(Object.entries(cfg).filter(([k]) => isAuthKey(k)));
-    if (!UUID_RE.test(acc || '') || !Object.keys(keys).length) return null;
     const dir = accDir(acc);
     fs.mkdirSync(dir, { recursive: true });
     const org = UUID_RE.test(cfg.lastActiveOrgUuid || '') ? cfg.lastActiveOrgUuid : null;
     writeAtomic(path.join(dir, 'auth.json'), JSON.stringify({ keys, lastActiveOrgUuid: org }), 0o600);
+    let cookies = true;
     for (const f of COOKIE_FILES) {
       const src = path.join(netDir, f);
       const dst = path.join(dir, f);
-      if (fs.existsSync(src)) fs.copyFileSync(src, dst); else fs.rmSync(dst, { force: true });
+      try { if (fs.existsSync(src)) fs.copyFileSync(src, dst); else if (!live) fs.rmSync(dst, { force: true }); }
+      catch (e) { if (!live) throw e; cookies = false; }
     }
-    const metaFile = path.join(dir, 'meta.json');
-    const old = readJson(metaFile) || {};
-    writeAtomic(metaFile, JSON.stringify({ accountUuid: acc, orgUuid: org, label: old.label || defaultLabel || null,
-      savedAt: Date.now() }, null, 2));
-    log('luu dang nhap app', acc.slice(0, 8));
+    writeMeta(acc, { orgUuid: org, defaultLabel, savedAt: Date.now(), tokenHash: tokenHash(keys), needsLogin: false,
+      ...(cookies ? { cookiesAt: Date.now() } : {}) });
+    log(live ? 'tu luu dang nhap app (app dang chay)' : 'luu dang nhap app', acc.slice(0, 8));
     return { accountUuid: acc, orgUuid: org };
+  }
+
+  // Goi dinh ky khi app dang chay: token doi (app tu lam moi, hoac vua dang nhap tai khoan moi) thi luu ngay,
+  // de ban luu luon la ban moi nhat. Khong doi gi thi khong ghi.
+  function autoSave(defaultLabel) {
+    const cfg = readJson(configFile);
+    const acc = cfg?.lastKnownAccountUuid;
+    if (!UUID_RE.test(acc || '')) return null;
+    if (!hasTokens(cfg)) { if (Object.keys(cfg).some(isAuthKey)) markLoggedOut(acc); return null; }
+    const m = readJson(path.join(accDir(acc), 'meta.json')) || {};
+    const a = readJson(path.join(accDir(acc), 'auth.json'));
+    const org = UUID_RE.test(cfg.lastActiveOrgUuid || '') ? cfg.lastActiveOrgUuid : null;
+    const keys = Object.fromEntries(Object.entries(cfg).filter(([k]) => isAuthKey(k)));
+    if (hasTokens(a?.keys) && !m.needsLogin && m.tokenHash === tokenHash(keys) && (m.orgUuid || null) === org) return null;
+    return save(defaultLabel, { live: true });
   }
 
   function restore(uuid) {
     const a = readJson(path.join(accDir(uuid), 'auth.json'));
-    if (!a?.keys || !Object.keys(a.keys).length) throw new Error('Bản lưu của tài khoản này không đủ — chuyển sang nó bằng "Thêm tài khoản" rồi đăng nhập lại');
+    if (!hasTokens(a?.keys)) throw new Error('Bản lưu của tài khoản này không còn token đăng nhập — cần đăng nhập lại');
     const { raw, cfg } = readConfig();
     for (const k of Object.keys(cfg)) if (isAuthKey(k)) delete cfg[k];
     Object.assign(cfg, a.keys);
@@ -380,6 +425,6 @@ export function createDesktopVault({ appDir, vaultDir, sessionBackupDir, log = (
     return moveSessions([...scanSessions().keys()], acc, org, { dryRun, allBacklog: true, backupName: 'dong-bo-phien' });
   }
 
-  return { current, list, setLabel, forget, backupAuth, rollback, save, restore, clear, syncSessions, countElsewhere,
+  return { current, list, setLabel, forget, backupAuth, rollback, save, autoSave, markLoggedOut, restore, clear, syncSessions, countElsewhere,
     family, orgFor, moveSessions, moveFamily, sessionsRoot };
 }

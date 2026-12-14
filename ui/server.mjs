@@ -234,10 +234,14 @@ async function appSwitch(target, { dryRun = false, sync = true } = {}) {
   const cur = v.current();
   const saved = v.list();
   const toSaved = saved.find((s) => s.accountUuid === target);
-  if (target !== 'new' && target !== cur.account && !toSaved?.complete) throw httpError(400, 'Không có bản lưu của tài khoản này');
+  if (target !== 'new' && target !== cur.account && !toSaved) throw httpError(400, 'Không có bản lưu của tài khoản này');
+  if (target === cur.account && !cur.signedIn) throw httpError(409, 'App chưa đăng nhập — đăng nhập trong app trước');
+  // Ban luu het hieu luc (da Log out trong app): van chuyen duoc - don phien san ve tai khoan do, mo app o man hinh
+  // dang nhap; dang nhap dung tai khoan la thay phien ngay, tool tu luu lai dang nhap moi.
+  const relogin = !!toSaved && target !== cur.account && !toSaved.complete;
   const dest = target === 'new' ? null : (target === cur.account ? { acc: cur.account, org: cur.org } : { acc: target, org: toSaved.orgUuid });
   const plan = {
-    from: cur.account, to: target, saveCurrent: !!(cur.account && cur.signedIn),
+    from: cur.account, to: target, saveCurrent: !!(cur.account && cur.signedIn), relogin,
     sessions: dest?.org && sync ? v.syncSessions(dest.acc, dest.org, { dryRun: true }) : null,
   };
   if (dryRun) return { dryRun: true, ...plan };
@@ -259,12 +263,12 @@ async function appSwitch(target, { dryRun = false, sync = true } = {}) {
       const labelOf = (uuid) => profiles.find((p) => p.accountUuid === uuid)?.email || null;
       const savedNow = v.save(labelOf(cur.account));
       let to = null;
-      if (target === 'new') v.clear();
+      if (target === 'new' || relogin) v.clear();
       else if (target !== cur.account) to = v.restore(target);
       const acc = target === 'new' ? null : target;
-      const org = target === cur.account ? cur.org : to?.orgUuid;
+      const org = target === cur.account ? cur.org : relogin ? toSaved.orgUuid : to?.orgUuid;
       const sessions = acc && org && sync ? v.syncSessions(acc, org) : null;
-      result = { ok: true, saved: savedNow?.accountUuid || null, to: target, sessions };
+      result = { ok: true, saved: savedNow?.accountUuid || null, to: target, relogin, sessions };
     } catch (e) {
       log('doi tai khoan loi, lui lai', e);
       try { v.rollback(bk); } catch (e2) { log('lui lai loi', e2); }
@@ -275,6 +279,21 @@ async function appSwitch(target, { dryRun = false, sync = true } = {}) {
     return result;
   } finally { switching = false; }
 }
+
+// Tu luu dang nhap app moi 15 giay: vua dang nhap tai khoan moi, hoac app tu lam moi token -> ban luu cap nhat ngay,
+// khong phai doi toi lan bam chuyen. Dang chuyen tai khoan thi bo qua (appSwitch tu lo).
+function autoSaveApp() {
+  if (switching) return;
+  const app = appDataDir();
+  if (!app) return;
+  try {
+    const v = createDesktopVault({ appDir: app, vaultDir: VAULT_DIR, sessionBackupDir: BACKUP_DIR, log });
+    const acc = v.current().account;
+    v.autoSave(listProfiles().find((p) => p.accountUuid === acc)?.email || null);
+  } catch (e) { log('tu luu dang nhap app loi', e); }
+}
+autoSaveApp();
+setInterval(autoSaveApp, 15 * 1000).unref();
 
 // ---------- phien dang chay ----------
 function alive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }
