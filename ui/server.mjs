@@ -10,6 +10,7 @@ import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { trackLimit, isActive } from './limit.mjs';
 import { createDesktopVault } from './desktop-accounts.mjs';
+import { parseHistory, summarize, usageAlerts, pickBest } from './usage.mjs';
 
 const HOME = os.homedir();
 const BASE = path.join(HOME, '.claude');
@@ -295,6 +296,50 @@ function autoSaveApp() {
 autoSaveApp();
 setInterval(autoSaveApp, 15 * 1000).unref();
 
+// ---------- han muc tung tai khoan (doc file app tu ghi, khong goi mang) ----------
+// Ung vien = tai khoan app da luu + ho so terminal, gop theo to chuc (han muc tinh theo tai khoan/to chuc).
+function usageState(profiles = listProfiles()) {
+  const app = appDataDir();
+  const byOrg = app ? summarize(parseHistory(readJson(path.join(app, 'plan-usage-history.json')))) : {};
+  const names = new Map();
+  let saved = [];
+  try { if (app) saved = createDesktopVault({ appDir: app, vaultDir: VAULT_DIR, sessionBackupDir: BACKUP_DIR }).list(); } catch { /* khong co kho */ }
+  const cands = [];
+  for (const s of saved) {
+    if (!s.orgUuid) continue;
+    const email = profiles.find((p) => p.accountUuid === s.accountUuid)?.email;
+    const name = s.label || email || 'tài khoản ' + s.accountUuid.slice(0, 8);
+    names.set(s.orgUuid, name);
+    cands.push({ org: s.orgUuid, name, kind: 'app', account: s.accountUuid, needsLogin: s.needsLogin });
+  }
+  for (const p of profiles) {
+    if (!p.orgUuid || !p.loggedIn) continue;
+    if (!names.has(p.orgUuid)) names.set(p.orgUuid, p.email || 'hồ sơ ' + p.name);
+    cands.push({ org: p.orgUuid, name: p.email || 'hồ sơ ' + p.name, kind: 'terminal', profile: p.name });
+  }
+  const best = pickBest(cands, byOrg);
+  return { byOrg, names: Object.fromEntries(names), best: best ? { ...best, u: undefined } : null };
+}
+
+function notifyUsage() {
+  let st;
+  try { st = usageState(); } catch (e) { log('doc han muc loi', e); return; }
+  const { alerts, keys } = usageAlerts(st.byOrg, notified);
+  if (!keys.length) return;
+  keys.forEach((k) => notified.add(k));
+  notified = new Set([...notified].slice(-300));
+  try { fs.writeFileSync(NOTIFIED_FILE, JSON.stringify([...notified])); } catch (e) { log('khong ghi duoc .notified.json', e); }
+  const a = alerts.sort((x, y) => y.level - x.level)[0];
+  if (!a) return;
+  const who = st.names[a.org] || 'tài khoản ' + a.org.slice(0, 8);
+  const win = a.kind === 'fh' ? 'khung 5 giờ' : 'khung 7 ngày';
+  const when = a.resetBy ? ` · reset trước ${fmtTime(a.resetBy)}` : '';
+  const alt = st.best && st.best.org !== a.org ? ` Còn nhiều lượt nhất: ${st.best.name}.` : '';
+  toastWin(a.level >= 100 ? `Hết ${win} · ${who}` : `Đã dùng ${a.value}% ${win} · ${who}`,
+    `${a.level >= 100 ? 'Phiên ở tài khoản này sẽ dừng.' : 'Sắp hết lượt.'}${when}.${alt}`);
+  log('canh bao han muc', a.org.slice(0, 8), a.kind, a.value + '%');
+}
+
 // ---------- phien dang chay ----------
 function alive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }
 
@@ -344,6 +389,11 @@ function scanLines(text, info, isTail) {
     else if (j.type === 'last-prompt' && j.lastPrompt) info.lastPrompt = j.lastPrompt;
     else if (j.type === 'queue-operation' && j.content && !info.firstPrompt) info.firstPrompt = String(j.content);
     if (j.entrypoint) info.entrypoint = j.entrypoint;
+    // Co ngu canh cua luot cuoi = luong token lan dau phai doc lai neu tiep tuc o tai khoan khac (cache khong dung chung).
+    const u = j.type === 'assistant' && !j.isSidechain && !j.isApiErrorMessage ? j.message?.usage : null;
+    if (u && Number.isFinite(u.input_tokens)) {
+      info.ctx = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.output_tokens || 0);
+    }
     info.limit = trackLimit(info.limit, j);
   }
 }
@@ -393,6 +443,7 @@ async function listSessions() {
       const desktop = d ? {
         localId: d.localId,
         owner: profs.find((p) => p.accountUuid === d.account)?.name || null,
+        account: d.account, org: d.org,
         archived: d.archived,
       } : null;
       if (d?.title) info.title = d.title; // ten dat trong app uu tien hon
@@ -403,6 +454,7 @@ async function listSessions() {
   out.sort((a, b) => b.mtime - a.mtime);
   index = new Map(out.map((s) => [s.id, s]));
   notifyLimits(out);
+  notifyUsage();
   return out;
 }
 
@@ -511,7 +563,9 @@ const server = http.createServer(async (req, res) => {
       const desktop = { ok: di.ok, running: !!di.running, active: profiles.find((p) => p.accountUuid === di.activeAccount)?.name || null };
       let appAccounts = { ok: false, saved: [], current: null };
       try { appAccounts = appAccountsState(profiles); } catch (e) { log('doc tai khoan app loi', e); }
-      return send(res, 200, { profiles, desktop, appAccounts, sessions: await listSessions(), kc: KC });
+      let usage = { byOrg: {}, names: {}, best: null };
+      try { usage = usageState(profiles); } catch (e) { log('doc han muc loi', e); }
+      return send(res, 200, { profiles, desktop, appAccounts, usage, sessions: await listSessions(), kc: KC });
     }
 
     // Moi thao tac co tac dung phu: can token + cung nguon goc

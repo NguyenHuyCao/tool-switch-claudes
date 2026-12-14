@@ -8,6 +8,12 @@ Công cụ chạy trên Windows để dùng **nhiều tài khoản Claude Code t
 - `restart-app.ps1`: khởi động lại app Claude desktop sau khi chuyển phiên (`-Mode stop|start` để chỉ tắt / chỉ mở).
 - **App desktop — tài khoản đã lưu** (trên trang quản lý): đổi tài khoản của app desktop bằng một nút. Khi bấm, tool tắt app, lưu đăng nhập đang mở (khoá `oauth:*` trong `config.json` và file `Network/Cookies`, vẫn ở dạng mã hoá của máy) vào `~/.kc-vault/desktop/<mã tài khoản>/`, nạp bản lưu của tài khoản đích, **dồn mọi phiên của app về tài khoản đích** rồi mở lại app. Vì vậy phiên luôn hiện đủ, dù đang ở tài khoản nào. Thêm tài khoản mới: bấm “Đăng xuất & thêm tài khoản”, đăng nhập trong app, rồi bấm “Lưu tài khoản + đồng bộ phiên”. Trước mỗi lần đổi có bản sao đăng nhập (`~/.kc-vault/desktop/_truoc-khi-doi`, giữ 5 bản) và bản sao danh sách phiên (`backups/dong-bo-phien`, giữ 20 bản); lỗi giữa chừng thì tự trả lại như cũ.
 
+  Tool tự lưu lại đăng nhập mỗi 15 giây khi app đang chạy (token vừa làm mới, hoặc vừa đăng nhập tài khoản mới). **Đừng bấm Log out trong app**: Log out huỷ đăng nhập ở máy chủ, khiến bản lưu hết dùng được. Tài khoản đó sẽ hiện "Cần đăng nhập lại"; bấm "Chuyển sang + đăng nhập" để dồn phiên sẵn sang rồi đăng nhập lại một lần.
+- **Hạn mức từng tài khoản:** mỗi thẻ tài khoản (app và terminal) có thanh % đã dùng của khung **5 giờ** và **7 ngày**, giờ reset và biểu đồ 7 ngày. Số lấy từ file `plan-usage-history.json` mà app desktop tự ghi: **tool không gọi mạng, không dùng token đăng nhập, không tốn lượt**. App chỉ ghi số cho tài khoản đang mở, nên số của tài khoản khác có nhãn "số cũ"; khung 5 giờ đã qua thì tự coi là về 0%. Kèm theo:
+  - thông báo Windows khi một tài khoản dùng tới 80%, 95% hoặc hết;
+  - gợi ý tài khoản còn nhiều lượt nhất (nút chuyển app sang một chạm) khi tài khoản đang mở sắp hết hoặc có phiên bị dừng;
+  - cảnh báo tốn lượt khi tiếp tục một phiên dài (≥ 50k token ngữ cảnh) ở tài khoản khác: bộ nhớ đệm không dùng chung giữa các tài khoản nên lượt đầu đọc lại toàn bộ ngữ cảnh. Nên `/compact` trước.
+
 ## Cài đặt
 
 Cần Node.js 18+ và Claude Code (lệnh `claude`, hoặc bản đi kèm app desktop).
@@ -26,7 +32,7 @@ git clone https://github.com/NguyenHuyCao/tool-switch-claudes.git "%USERPROFILE%
 %USERPROFILE%\claude-switch\kc.cmd autostart on      :: tự bật trang quản lý khi đăng nhập Windows
 ```
 
-Test: `node --test ui/limit.test.mjs ui/desktop-accounts.test.mjs` (phần đổi tài khoản chạy trên thư mục giả, không đụng app thật).
+Test: `node --test ui/limit.test.mjs ui/desktop-accounts.test.mjs ui/usage.test.mjs` (phần đổi tài khoản chạy trên thư mục giả, không đụng app thật).
 
 ## An toàn
 

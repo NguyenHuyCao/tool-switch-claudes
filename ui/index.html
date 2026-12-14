@@ -46,6 +46,19 @@ button.primary:hover:not(:disabled) { filter: brightness(1.08); }
 .b-ok { background: var(--ok-soft); color: var(--ok); }
 .b-warn { background: var(--warn-soft); color: var(--warn); }
 .warn-text { color: var(--warn); }
+.usage { margin: 8px 0 2px; display: grid; gap: 5px; }
+.ubar { display: grid; grid-template-columns: 52px 1fr; gap: 2px 8px; align-items: center; font-size: 12px; }
+.ubar .track { height: 7px; border-radius: 99px; background: var(--line); overflow: hidden; }
+.ubar .fill { height: 100%; border-radius: 99px; background: var(--ok); }
+.ubar .fill.warn { background: var(--warn); }
+.ubar .fill.bad { background: var(--bad); }
+.ubar .fill.est { opacity: .45; }
+.ubar .note { grid-column: 2; color: var(--muted); font-size: 11.5px; }
+.ubar b { font-variant-numeric: tabular-nums; }
+.spark { width: 100%; height: 26px; display: block; }
+.spark .l-fh { stroke: var(--accent); }
+.spark .l-sd { stroke: var(--muted); stroke-dasharray: 3 2; }
+.suggest { border-color: var(--ok); background: var(--ok-soft); margin-bottom: 10px; display: flex; gap: 8px 14px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
 .b-bad { background: var(--bad-soft); color: var(--bad); }
 .b-run { background: var(--accent-soft); color: var(--accent); }
 .b-limit { background: var(--bad); color: #fff; }
@@ -119,6 +132,7 @@ body.busy main button { pointer-events: none; opacity: .5; }
 
   <section id="appSection" hidden>
     <h2>App desktop — tài khoản đã lưu</h2>
+    <div id="suggest"></div>
     <div id="appCurrent" class="card app-current"></div>
     <div class="accounts" id="appAccounts" style="margin-top:10px"></div>
   </section>
@@ -239,6 +253,7 @@ function renderAccounts() {
       el('div', { class: 'acc-head' }, el('span', { class: 'acc-name' }, p.name), status),
       el('div', { class: 'acc-mail small ' + (p.email ? '' : 'muted') }, p.email || 'chưa rõ email'),
       el('div', { class: 'small muted' }, shared),
+      p.loggedIn ? usageBlock(p.orgUuid) : null,
       el('div', { class: 'actions' },
         el('button', { onclick: async () => { try { await post('/api/login', { profile: p.name }); toast('Đã mở terminal — gõ /login. Nếu trình duyệt tự vào tài khoản cũ: đăng xuất claude.ai trên trình duyệt, hoặc chép link đăng nhập sang cửa sổ ẩn danh', false, 9000); } catch (e) { toast(e.message, true); } } },
           p.loggedIn ? 'Mở terminal / đổi đăng nhập' : 'Đăng nhập'))));
@@ -251,6 +266,80 @@ function renderAccounts() {
       const name = inp.value.trim().toLowerCase();
       try { await post('/api/setup', { name }); toast('Đã tạo hồ sơ ' + name); await load(); } catch (e) { toast(e.message, true); }
     } }, 'Tạo'))));
+}
+
+// ---------- han muc tung tai khoan (so app desktop tu ghi; tool khong goi mang, khong ton luot) ----------
+const fmtTok = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : Math.max(1, Math.round(n / 1000)) + 'k');
+const BIG_CTX = 50000;
+function usageOf(org) { return org ? state.usage?.byOrg?.[org] || null : null; }
+// Gio reset that (tu thong bao "hit your limit") cua mot phien app thuoc to chuc nay, neu con hieu luc.
+function limitResetFor(org) {
+  const t = state.sessions.filter((s) => s.limit?.resetAt > Date.now() && s.desktop?.org === org).map((s) => s.limit.resetAt);
+  return t.length ? Math.min(...t) : null;
+}
+function ubar(label, v, note, est) {
+  const cls = 'fill' + (v >= 95 ? ' bad' : v >= 80 ? ' warn' : '') + (est ? ' est' : '');
+  return el('div', { class: 'ubar' },
+    el('span', {}, label), el('span', { class: 'track', role: 'meter', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(v ?? 0), 'aria-label': label },
+      el('span', { class: cls, style: `width:${Math.max(v ? 2 : 0, v ?? 0)}%;display:block` })),
+    el('span', {}), el('span', { class: 'note' }, el('b', {}, v == null ? '—' : v + '%'), note ? ' · ' + note : ''));
+}
+function spark(hist) {
+  if (!hist || hist.length < 2) return null;
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('class', 'spark'); svg.setAttribute('viewBox', '0 0 100 26'); svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', 'Hạn mức 7 ngày qua: đường liền = 5 giờ, đường đứt = 7 ngày');
+  const t0 = hist[0][0], span = Math.max(1, hist[hist.length - 1][0] - t0);
+  for (const [i, cls] of [[1, 'l-fh'], [2, 'l-sd']]) {
+    const pts = hist.filter((h) => h[i] != null).map((h) => `${((h[0] - t0) / span * 100).toFixed(1)},${(24 - h[i] * 0.22).toFixed(1)}`).join(' ');
+    if (!pts) continue;
+    const pl = document.createElementNS(NS, 'polyline');
+    pl.setAttribute('points', pts); pl.setAttribute('fill', 'none'); pl.setAttribute('stroke-width', '1.4');
+    pl.setAttribute('vector-effect', 'non-scaling-stroke'); pl.setAttribute('class', cls);
+    svg.append(pl);
+  }
+  const title = document.createElementNS(NS, 'title'); title.textContent = 'Lịch sử 7 ngày: liền = khung 5 giờ, đứt = khung 7 ngày';
+  svg.append(title);
+  return svg;
+}
+function usageBlock(org) {
+  const u = usageOf(org);
+  if (!u) return el('div', { class: 'usage small muted' }, org ? 'Chưa có số hạn mức — app ghi số khi đang mở bằng tài khoản này.' : 'Chưa biết tổ chức của tài khoản này nên chưa ghép được hạn mức.');
+  const realReset = u.fh >= 100 ? limitResetFor(org) : null;
+  const fhNote = u.fhEstimated ? `đã qua khung (lúc ghi ${u.fhRaw}%)`
+    : realReset ? 'reset lúc ' + hhmm(realReset) : u.fhResetBy ? 'reset trước ' + hhmm(u.fhResetBy) : '';
+  const sdNote = u.sdEstimated ? `đã qua khung (lúc ghi ${u.sdRaw}%)` : '';
+  return el('div', { class: 'usage' },
+    ubar('5 giờ', u.fh, fhNote, u.fhEstimated), ubar('7 ngày', u.sd, sdNote, u.sdEstimated),
+    spark(u.history),
+    el('div', { class: 'small muted', title: new Date(u.t).toLocaleString('vi-VN') },
+      (u.stale ? 'Số cũ — ' : '') + 'app ghi ' + ago(u.t) + (u.stale ? '; mở app bằng tài khoản này để cập nhật' : '')));
+}
+// Canh bao chi phi khi tiep tuc mot phien dai o tai khoan khac: cache khong dung chung giua tai khoan
+// (va tu het han sau vai phut khong dung), nen luot dau doc lai ca ngu canh, tinh vao han muc tai khoan moi.
+function costNote(s, profileName) {
+  if (!(s.ctx >= BIG_CTX)) return '';
+  const p = state.profiles.find((x) => x.name === profileName);
+  const u = usageOf(p?.orgUuid);
+  return `\n\nTốn lượt: phiên này có ngữ cảnh ~${fmtTok(s.ctx)} token. Lượt đầu ở tài khoản ${profileName} phải đọc lại toàn bộ `
+    + '(bộ nhớ đệm không dùng chung giữa các tài khoản). Nên gõ /compact ngay ở lượt đầu, hoặc mở phiên mới kèm bản tóm tắt.'
+    + (u ? `\nHạn mức ${profileName}: 5 giờ ${u.fh}% · 7 ngày ${u.sd ?? '—'}%` + (u.stale ? ' (số cũ)' : '') : '');
+}
+
+// Gợi ý tài khoản còn nhiều lượt nhất (server chọn trong tài khoản app đã lưu + hồ sơ terminal).
+function suggestBox(curOrg) {
+  const b = state.usage?.best;
+  if (!b || b.org === curOrg) return null;
+  const u = usageOf(b.org);
+  const curApp = state.appAccounts?.current?.account;
+  const btn = b.kind === 'app' && b.account !== curApp
+    ? el('button', { class: 'primary', onclick: () => appSwitch(b.account, b.name) }, b.needsLogin ? 'Chuyển app sang + đăng nhập' : 'Chuyển app sang')
+    : null;
+  return el('div', { class: 'card suggest' },
+    el('div', {}, el('b', {}, 'Còn nhiều lượt nhất: ' + b.name),
+      el('div', { class: 'small' }, `5 giờ ${u.fh}% · 7 ngày ${u.sd ?? '—'}%` + (b.kind === 'terminal' ? ` · hồ sơ terminal ${b.profile}` : ''))),
+    btn);
 }
 
 // ---------- app desktop: tai khoan da luu, doi 1 cham ----------
@@ -272,6 +361,13 @@ async function appSwitch(target, targetName) {
   if (plan.sessions) lines.push(plan.sessions.moved || plan.sessions.duplicatesRemoved
     ? `Dồn phiên: ${plan.sessions.moved} phiên chuyển về ${targetName}` + (plan.sessions.duplicatesRemoved ? `, bỏ ${plan.sessions.duplicatesRemoved} bản trùng` : '') + ` (tổng ${plan.sessions.total}, có bản sao lưu trước khi dồn)`
     : `Phiên: cả ${plan.sessions.total} phiên đã ở ${targetName}`);
+  const tu = target !== 'new' ? usageOf(A.saved.find((s) => s.accountUuid === target)?.orgUuid || (target === A.current.account ? A.current.org : null)) : null;
+  if (tu) lines.push(`Hạn mức của ${targetName}: 5 giờ ${tu.fh}% · 7 ngày ${tu.sd ?? '—'}%` + (tu.stale ? ' (số cũ)' : '') + (tu.fh >= 95 ? ' — gần hết, cân nhắc tài khoản khác!' : ''));
+  if (target !== A.current.account) {
+    const big = state.sessions.filter((s) => s.desktop && s.ctx >= BIG_CTX).sort((a, b) => b.mtime - a.mtime).slice(0, 3);
+    if (big.length) lines.push('Lưu ý tốn lượt: tài khoản mới không dùng chung bộ nhớ đệm, nên lượt đầu của mỗi phiên dài sẽ đọc lại toàn bộ ngữ cảnh. '
+      + 'Nên gõ /compact trước khi làm tiếp. Ví dụ:\n- ' + big.map((s) => `${s.title} (~${fmtTok(s.ctx)} token)`).join('\n- '));
+  }
   lines.push('Phiên chạy ở terminal không bị ảnh hưởng.');
   if (!confirm(lines.join('\n\n') + '\n\nTiếp tục?')) return;
   document.body.classList.add('busy');
@@ -310,6 +406,10 @@ function renderAppAccounts() {
         onclick: () => appSwitch(cur.account, curName) }, cur.saved ? 'Đồng bộ phiên' : 'Lưu tài khoản + đồng bộ phiên')
     : null;
   $('#appCurrent').replaceChildren(info, el('div', { class: 'actions', style: 'margin:0' }, syncBtn));
+  // Chi goi y khi tai khoan dang mo sap het (>= 80% khung 5 gio hoac >= 95% khung 7 ngay) hoac chua dang nhap.
+  const cu = usageOf(cur.org);
+  const tight = !cur.signedIn || (cu && (cu.fh >= 80 || cu.sd >= 95));
+  $('#suggest').replaceChildren(tight ? suggestBox(cur.signedIn ? cur.org : null) || '' : '');
 
   const box = $('#appAccounts'); box.replaceChildren();
   for (const a of A.saved) {
@@ -321,6 +421,7 @@ function renderAppAccounts() {
           : a.needsLogin ? el('span', { class: 'badge b-warn', title: 'Tài khoản này từng bị Log out trong app nên bản lưu hết hiệu lực' }, 'Cần đăng nhập lại') : null),
       el('div', { class: 'acc-mail small muted' }, (a.email && a.label && a.label !== a.email ? a.email + ' · ' : '') + 'mã ' + short(a.accountUuid) +
         (a.savedAt ? ' · lưu ' + ago(a.savedAt) : '')),
+      usageBlock(a.orgUuid),
       el('div', { class: 'actions' },
         el('button', { class: 'primary', disabled: isCur,
           title: a.complete ? 'Tắt app, đổi sang tài khoản này, đưa mọi phiên theo, mở lại'
@@ -396,6 +497,8 @@ function renderList() {
             s.branch ? el('span', {}, 'nhánh ', el('code', {}, s.branch)) : null,
             el('span', { title: new Date(s.mtime).toLocaleString('vi-VN') }, ago(s.mtime)),
             el('span', {}, size(s.size)),
+            s.ctx ? el('span', { title: 'Cỡ ngữ cảnh ở lượt cuối — lượng token lượt đầu phải đọc lại nếu tiếp tục ở tài khoản khác', class: s.ctx >= BIG_CTX ? 'warn-text' : '' },
+              'ngữ cảnh ~' + fmtTok(s.ctx)) : null,
             el('code', { title: 'Mã phiên' }, s.id.slice(0, 8)))),
         statusBadge),
       s.lastPrompt ? el('div', { class: 'prompt', title: s.lastPrompt }, 'Lệnh cuối: ' + s.lastPrompt) : null,
@@ -416,6 +519,7 @@ function renderList() {
                 + (fam.length > 1 ? `Phiên này nằm trong một cây ${fam.length} phiên (cha / con / tách nhánh). Cả cây đi cùng để app hiện đúng như cũ:\n` : '')
                 + names + (fam.length > 12 ? `\n… và ${fam.length - 12} phiên nữa` : '')
                 + (extra ? `\n\nĐi kèm: ${extra}.` : '')
+                + costNote(s, pick())
                 + '\n\nCó bản sao trước khi chuyển; lỗi giữa chừng thì tự trả lại như cũ.';
               if (!confirm(msg)) return;
               const r = await post('/api/move', { id: s.id, profile: pick() });
@@ -429,7 +533,10 @@ function renderList() {
           : null,
         el('button', { class: s.desktop ? '' : 'primary', disabled: !!run || !s.cwdExists,
           title: run ? 'Phiên đang chạy — dừng nó trước' : 'Mở lại phiên này trong cửa sổ terminal bằng tài khoản đã chọn',
-          onclick: async () => { try { await post('/api/open', { id: s.id, profile: pick() }); toast('Đã mở cửa sổ terminal (tài khoản ' + pick() + ') — xem thanh tác vụ'); setTimeout(load, 5000); } catch (e) { toast(e.message, true); } } }, 'Mở ở terminal'),
+          onclick: async () => {
+            const note = costNote(s, pick());
+            if (note && !confirm(`Mở tiếp phiên “${s.title}” ở terminal bằng tài khoản ${pick()}?` + note)) return;
+            try { await post('/api/open', { id: s.id, profile: pick() }); toast('Đã mở cửa sổ terminal (tài khoản ' + pick() + ') — xem thanh tác vụ'); setTimeout(load, 5000); } catch (e) { toast(e.message, true); } } }, 'Mở ở terminal'),
         el('button', { disabled: !s.cwdExists, title: 'Phiên mới, cùng thư mục',
           onclick: async () => { try { await post('/api/new', { id: s.id, profile: pick() }); toast('Đã mở phiên mới'); } catch (e) { toast(e.message, true); } } }, 'Phiên mới ở đây'),
         el('button', { disabled: !s.cwdExists, onclick: async () => {
@@ -503,6 +610,7 @@ function renderLimits() {
     el('ul', {}, ...hit.slice(0, 8).map((s) => el('li', {},
       el('a', { href: '#row-' + s.id, onclick: (e) => { e.preventDefault(); document.getElementById('row-' + s.id)?.scrollIntoView({ behavior: 'smooth', block: 'center' }); } }, s.title),
       ' — ' + limitLabel(s.limit) + ' · báo ' + ago(s.limit.at)))),
+    suggestBox(null),
     el('div', { class: 'small' }, 'Chờ đến giờ reset, hoặc bấm vào phiên rồi chọn tài khoản khác và bấm “Mở ở terminal” / “Chuyển sang app”. Chuyển là do bạn quyết định — tool không tự đổi tài khoản.'),
     el('div', { class: 'actions' }, el('button', { onclick: async () => {
       try { await post('/api/test-notify', {}); toast('Đã gửi thông báo thử — xem góc phải màn hình'); } catch (e) { toast(e.message, true); }
