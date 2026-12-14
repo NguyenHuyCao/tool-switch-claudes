@@ -318,7 +318,8 @@ async function autoSyncAfterLogin(v, { accountUuid: acc, orgUuid: org }) {
     toastWin('Chưa đồng bộ được phiên', 'Mở trang quản lý và bấm “Đồng bộ phiên”. ' + (e.message || ''));
   }
 }
-autoSaveApp();
+// Lan dau chay sau khi nap het file: autoSyncAfterLogin dung toastWin (can TOAST_B64 khai bao o duoi).
+setImmediate(autoSaveApp);
 setInterval(autoSaveApp, 15 * 1000).unref();
 
 // ---------- han muc tung tai khoan (doc file app tu ghi, khong goi mang) ----------
